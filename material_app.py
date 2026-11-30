@@ -108,6 +108,8 @@ def must_master():
 EMP_REQUIRED=['사번','소속부서','이름','관리부서','권한','사용여부','PIN해시','PIN솔트','변경필요','최종수정일']
 DEPT_REQUIRED=['부서코드','그룹명','부서명','사용여부']
 MASTER_REQUIRED=['병원품목ID','관리품명','관리규격','관리단위','사용여부']
+PACK_HEADERS=['재고기준단위','관리단위당수량']  # 예: BOX / EA / 20
+
 STOCK_REQUIRED=['재고ID','부서코드','병원품목ID','기초재고','입고누계','출고누계','조정누계','현재고','재고단위','실사일','실사자','비고']
 REQUEST_REQUIRED=['신청ID','신청일','부서코드','신청자사번','병원품목ID','신청수량','신청단위','처리상태','승인자','승인일','출고수량','출고일','비고']
 CHANGE_REQUIRED=['변경ID','발견일시','병원품목ID','Hira_코드','변경항목','기존값','신규값','적용일자','고시번호','상태','승인자','승인일시','반영일시','출처','비고']
@@ -154,6 +156,33 @@ def posint(v, allow_zero=False):
     except Exception: raise ValueError('수량은 정수여야 합니다.')
     if x<(0 if allow_zero else 1) or x>100000000: raise ValueError('수량 범위를 확인하세요.')
     return x
+
+def pack_details(row, *, strict=False):
+    """Return (ordering/pack unit, inventory unit, units per pack).
+
+    Legacy single-unit items default 1:1; BOX/PACK without a verified factor are never
+    silently interpreted as EA.
+    """
+    unit=safe_str(row.get('관리단위','')).upper().strip()
+    base=safe_str(row.get('재고기준단위','')).upper().strip() or unit
+    raw=safe_str(row.get('관리단위당수량','')).strip()
+    factor=posint(raw) if raw else 1
+    if unit in ('BOX','PACK','SET','KIT','ROLL','BAG','CASE') and not raw and (strict or base!=unit):
+        raise ValueError('포장단위 품목은 관리단위당수량(예: 1 BOX=20 EA)을 입력해야 합니다.')
+    if factor>1 and (not base or base==unit):
+        raise ValueError('환산수량이 1보다 크면 재고기준단위(EA 등)를 관리단위와 다르게 지정해야 합니다.')
+    if unit==base and factor!=1:
+        raise ValueError('관리단위와 재고기준단위가 같으면 환산수량은 1이어야 합니다.')
+    return unit,base,factor
+
+
+def show_pack(row):
+    try:
+        unit,base,factor=pack_details(row)
+        return f'1 {unit} = {factor:,} {base}' if unit!=base else f'1 {unit} = 1 {base}'
+    except ValueError:
+        return '환산정보 확인 필요'
+
 
 def item_label(r): return f"{r.get('병원품목ID','')} | {r.get('관리품명','')} | {r.get('관리규격','')}"
 
@@ -517,27 +546,35 @@ def render_master_catalog():
         with st.form('master_quick_spec_unit'):
             a,b=st.columns(2)
             edit_spec=a.text_input('병원 관리규격 *',value=target.get('관리규격',''),key='quick_spec')
-            edit_unit=b.text_input('병원 관리단위 *',value=target.get('관리단위',''),key='quick_unit',help='재고·신청의 기준단위로 사용합니다. 실제 포장 단위가 달라지는 변경은 주의하세요.')
+            edit_unit=b.text_input('병원 관리단위 *',value=target.get('관리단위',''),key='quick_unit',help='예: BOX, EA, SET')
+            a,b=st.columns(2)
+            quick_base=a.text_input('재고기준단위 *',value=target.get('재고기준단위') or ('EA' if target.get('관리단위','').upper()=='BOX' else target.get('관리단위','')),key='quick_base',help='BOX 품목은 일반적으로 EA로 재고 관리')
+            quick_factor=b.number_input('관리단위 1개당 재고수량',min_value=1,max_value=100000000,value=int(target.get('관리단위당수량') or 1),step=1,key='quick_factor')
+            st.caption(f'자동 환산: 1 {edit_unit or chr(63)} = {quick_factor:,} {quick_base or chr(63)}')
             edit_reason=st.text_input('수정 사유',placeholder='예: 업체 규격 확인 후 교정',key='quick_reason')
             confirm_unit=st.checkbox('단위 변경 시 기존 재고·신청에 미치는 영향을 확인했습니다.',key='quick_unit_confirm')
             quick_save=st.form_submit_button('선택 품목 규격·단위 수정 저장',type='primary')
         if quick_save:
             try:
                 must_master()
-                if not edit_spec.strip() or not edit_unit.strip():
+                if not edit_spec.strip() or not edit_unit.strip() or not quick_base.strip():
                     raise ValueError('관리규격과 관리단위를 모두 입력하세요.')
                 if not edit_reason.strip():
                     raise ValueError('수정 사유를 입력하세요.')
                 hh,rr=sheet_data('Hospital_Master')
                 current=next((r for r in rr if r.get('병원품목ID')==target['병원품목ID']),None)
                 if not current: raise ValueError('품목을 찾지 못했습니다. 화면을 새로고침하세요.')
-                if current.get('관리규격','')!=target.get('관리규격','') or current.get('관리단위','')!=target.get('관리단위',''):
+                if any(current.get(k,'')!=target.get(k,'') for k in ('관리규격','관리단위','재고기준단위','관리단위당수량')):
                     raise ValueError('다른 사용자가 규격·단위를 변경했습니다. 다시 조회해 주세요.')
                 edits={}
                 if edit_spec.strip()!=current.get('관리규격',''):edits['관리규격']=edit_spec.strip()
                 if edit_unit.strip()!=current.get('관리단위',''):edits['관리단위']=edit_unit.strip()
+                for key,value in [('재고기준단위',quick_base.strip().upper()),('관리단위당수량',str(quick_factor))]:
+                    if key not in hh:raise ValueError(f'Hospital_Master에 {key} 헤더를 먼저 추가해 주세요.')
+                    if value!=current.get(key,''):edits[key]=value
+                pack_details({'관리단위':edit_unit,'재고기준단위':quick_base,'관리단위당수량':str(quick_factor)},strict=True)
                 if not edits: raise ValueError('변경된 정보가 없습니다.')
-                if '관리단위' in edits:
+                if any(k in edits for k in ('관리단위','재고기준단위','관리단위당수량')):
                     if not confirm_unit: raise ValueError('단위 변경 영향 확인에 체크해 주세요.')
                     _,stock=sheet_data('Hospital_Stock')
                     linked=[r for r in stock if r.get('병원품목ID')==target['병원품목ID']]
@@ -619,6 +656,10 @@ def render_master_catalog():
         name=a.text_input('관리품명 *',value=defaults.get('관리품명') or selected_hira.get('Hira_품명',''))
         spec=b.text_input('관리규격 *',value=defaults.get('관리규격') or selected_hira.get('Hira_규격',''))
         unit=c.text_input('관리단위 *',value=defaults.get('관리단위') or selected_hira.get('Hira_단위','EA'))
+        a,b=st.columns(2)
+        base=a.text_input('재고기준단위 *',value=defaults.get('재고기준단위') or ('EA' if (defaults.get('관리단위') or selected_hira.get('Hira_단위','EA')).upper()=='BOX' else (defaults.get('관리단위') or selected_hira.get('Hira_단위','EA'))))
+        factor=b.number_input('관리단위 1개당 재고수량 *',min_value=1,max_value=100000000,value=int(defaults.get('관리단위당수량') or 1),step=1,key='master_pack_factor')
+        st.caption(f'1 {unit} = {factor:,} {base} (실제 포장규격 확인 후 저장)')
         a,b,c=st.columns(3)
         major=a.selectbox('대분류', ['']+categories, index=(['']+categories).index(defaults.get('대분류','')) if defaults.get('대분류','') in categories else 0)
         middle=b.text_input('중분류',value=defaults.get('중분류',''))
@@ -634,16 +675,19 @@ def render_master_catalog():
     if pressed:
         try:
             must_master()
-            if not name.strip() or not spec.strip() or not unit.strip():raise ValueError('관리품명, 관리규격, 관리단위는 필수입니다.')
+            if not name.strip() or not spec.strip() or not unit.strip() or not base.strip():raise ValueError('관리품명, 관리규격, 관리단위, 재고기준단위는 필수입니다.')
+            for key in PACK_HEADERS:
+                if key not in h:raise ValueError(f'Hospital_Master에 {key} 헤더를 추가해야 합니다.')
+            pack_details({'관리단위':unit,'재고기준단위':base,'관리단위당수량':str(factor)},strict=True)
             if not agree:raise ValueError('중복 확인을 체크하세요.')
             hh,rr=sheet_data('Hospital_Master')
             duplicates=[r for r in rr if normalize(r.get('관리품명'))==normalize(name) and normalize(r.get('관리규격'))==normalize(spec) and (not target or r['병원품목ID']!=target['병원품목ID'])]
             if duplicates:raise ValueError('동일한 관리품명·규격 품목이 있습니다: '+', '.join(r['병원품목ID'] for r in duplicates[:5]))
-            if target and unit.strip()!=target.get('관리단위',''):
+            if target and (unit.strip()!=target.get('관리단위','') or base.strip()!=target.get('재고기준단위','') or str(factor)!=str(target.get('관리단위당수량','') or 1)):
                 _,stock_rows=sheet_data('Hospital_Stock')
                 if any(r.get('병원품목ID')==target['병원품목ID'] for r in stock_rows):
                     raise ValueError('부서 재고가 등록된 품목의 관리단위는 바로 바꿀 수 없습니다. 재고단위·환산수량 확인이 필요합니다.')
-            fields={'관리품명':name,'관리규격':spec,'관리단위':unit,'대분류':major,'중분류':middle,'사용여부':enabled,'OCS_수가코드':ocs,'OCS_표준코드':standard,'Hira_코드':hira,'업체_제품명':vendor}
+            fields={'관리품명':name,'관리규격':spec,'관리단위':unit,'재고기준단위':base.upper().strip(),'관리단위당수량':str(factor),'대분류':major,'중분류':middle,'사용여부':enabled,'OCS_수가코드':ocs,'OCS_표준코드':standard,'Hira_코드':hira,'업체_제품명':vendor}
             if not target and selected_hira and safe_str(hira).upper()==selected_hira.get('Hira_코드','').upper():
                 fields.update({k:v for k,v in selected_hira.items() if k in hh and v})
             if '비고' in hh:fields['비고']=note
@@ -704,7 +748,19 @@ def render_inventory(user):
     else:
         st.info('처음 등록하는 품목입니다. 초기재고 수량을 입력하세요.')
         mode='초기재고'
-    qty=st.number_input('실물 재고 총수량' if mode!='사용 차감' else '사용 수량',min_value=0 if mode!='사용 차감' else 1,step=1,value=0 if mode!='사용 차감' else 1)
+    try:
+        pack_unit,base_unit,pack_factor=pack_details(selected,strict=True)
+    except ValueError as exc:
+        st.error(str(exc));return
+    qty_mode=st.radio('수량 입력 방식',['재고기준단위 직접입력','BOX·포장 + 낱개'],horizontal=True,key='stock_input_kind') if pack_unit!=base_unit else '재고기준단위 직접입력'
+    if qty_mode=='BOX·포장 + 낱개':
+        a,b=st.columns(2)
+        boxes=a.number_input(f'{pack_unit} 수량',min_value=0,step=1,key='stock_pack_qty')
+        each=b.number_input(f'{base_unit} 낱개 수량',min_value=0,max_value=max(0,pack_factor-1),step=1,key='stock_each_qty')
+        qty=int(boxes)*pack_factor+int(each)
+        st.info(f'{boxes:,} {pack_unit} + {each:,} {base_unit} = {qty:,} {base_unit}')
+    else:
+        qty=int(st.number_input(f'실물 재고 수량 ({base_unit})' if mode!='사용 차감' else f'사용 수량 ({base_unit})',min_value=0 if mode!='사용 차감' else 1,step=1,value=0 if mode!='사용 차감' else 1))
     memo=st.text_input('실사·조정 사유',value='초기재고 조사' if not old else '')
     if st.button('재고 저장',type='primary'):
         try:
@@ -715,6 +771,8 @@ def render_inventory(user):
             hh,latest=sheet_data('Hospital_Stock')
             current=next((r for r in latest if r['부서코드']==code and r['병원품목ID']==iid),None)
             before=current_stock(current) if current else 0
+            if current and safe_str(current.get('재고단위')).upper()!=base_unit:
+                raise ValueError('기존 재고단위가 새 기준단위와 다릅니다. 임의 환산하지 않고 저장을 중단합니다.')
             if current and mode=='초기재고':raise ValueError('이미 재고가 등록된 품목입니다.')
             if not current and mode!='초기재고':raise ValueError('재고가 새로 등록되었습니다. 다시 조회하세요.')
             newqty=before-int(qty) if mode=='사용 차감' else int(qty)
@@ -730,9 +788,9 @@ def render_inventory(user):
             else:
                 entry={'재고ID':uuid.uuid4().hex,'부서코드':code,'병원품목ID':iid,'기초재고':str(qty),
                        '입고누계':'0','출고누계':'0','조정누계':'0','현재고':str(qty),
-                       '재고단위':selected.get('관리단위','EA'),'실사일':now(),'실사자':e['사번'],'비고':memo}
+                       '재고단위':base_unit,'실사일':now(),'실사자':e['사번'],'비고':memo}
                 append_fields('Hospital_Stock',entry,hh)
-            st.success(f'저장 완료: {newqty} {selected.get("관리단위","")}');st.rerun()
+            st.success(f'저장 완료: {newqty:,} {base_unit}');st.rerun()
         except (ValueError,PermissionError) as exc:st.error(str(exc))
     st.caption('현재 구성은 실사값 직접 저장 방식입니다. 동시 재고수정·이력의 원자성은 실운영 전 보강해야 합니다.')
 
@@ -748,10 +806,15 @@ def render_request_new(user):
         selected=selection_table(search_items(items,query,limit=200),'req_sel_'+hashlib.md5(query.encode()).hexdigest()[:10])
         if selected:
             qty=st.number_input('신청수량',min_value=1,step=1,value=1)
-            unit=st.text_input('신청단위',value=selected.get('관리단위','EA'))
+            try:
+                unit,base_unit,pack_factor=pack_details(selected,strict=True)
+            except ValueError as exc:
+                st.warning(str(exc)+' MASTER에게 포장환산 설정을 요청하세요.')
+                return
+            st.caption(f'신청단위: {unit} · 자동환산: 1 {unit} = {pack_factor:,} {base_unit} · 신청 {qty:,} {unit} = {int(qty)*pack_factor:,} {base_unit}')
             if st.button('신청 목록에 추가'):
                 item={'병원품목ID':selected['병원품목ID'],'관리품명':selected.get('관리품명',''),
-                      '관리규격':selected.get('관리규격',''),'신청수량':int(qty),'신청단위':unit}
+                      '관리규격':selected.get('관리규격',''),'신청수량':int(qty),'신청단위':unit,'환산수량':pack_factor,'재고기준단위':base_unit}
                 bag=st.session_state.setdefault('cart',[])
                 same=next((r for r in bag if r['병원품목ID']==item['병원품목ID'] and r['신청단위']==unit),None)
                 if same:same['신청수량']+=int(qty)
@@ -777,8 +840,13 @@ def render_request_new(user):
                     current=by_id.get(item['병원품목ID'])
                     if not current or not active(current.get('사용여부')):raise ValueError('사용중지/삭제 품목이 신청목록에 있습니다.')
                     if not item['신청단위'].strip():raise ValueError('신청단위는 필수입니다.')
+                    if '환산수량' not in hh or '재고기준단위' not in hh:
+                        raise ValueError('Hospital_Request에 환산수량, 재고기준단위 헤더를 추가해야 합니다.')
+                    if (current.get('관리단위','').upper()!=item['신청단위'].upper() or
+                        str(pack_details(current,strict=True)[2])!=str(item['환산수량'])):
+                        raise ValueError('등록 이후 포장규격이 변경되었습니다. 신청목록을 다시 구성하세요.')
                     payload.append([safe_str({'신청ID':uuid.uuid4().hex,'신청일':now(),'부서코드':code,'신청자사번':user['사번'],
-                       '병원품목ID':item['병원품목ID'],'신청수량':item['신청수량'],'신청단위':item['신청단위'],
+                       '병원품목ID':item['병원품목ID'],'신청수량':item['신청수량'],'신청단위':item['신청단위'],'환산수량':item['환산수량'],'재고기준단위':item['재고기준단위'],
                        '처리상태':'신청','비고':memo}.get(k,'')) for k in hh])
                 ws('Hospital_Request').append_rows(payload,value_input_option='RAW')
                 refresh();st.session_state['cart']=[];st.success(f'{len(payload)}건 신청 완료');st.rerun()
