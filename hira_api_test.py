@@ -41,17 +41,7 @@ HISTORY_FIELDS = ['치료재료코드', '적용시작일', '적용종료일', '�
                   '품목명', '규격', '단위', '재질', '제조회사', '수입(판매)업소']
 
 
-def _classify_keyword(keyword: str) -> dict[str, str]:
-    """단일 통합 검색어를 입력했을 때 서버 파라미터 힌트를 추론."""
-    q = keyword.strip()
-    upper_q = q.upper()
-    if re.fullmatch(r'[A-Z][0-9A-Z-]{3,19}', upper_q) and any(ch.isdigit() for ch in upper_q):
-        return {'mcatCd': upper_q}
-    return {}
-
-
 def make_request(
-    keyword: str = '',
     code: str = '',
     item_name: str = '',
     spec_name: str = '',
@@ -60,30 +50,19 @@ def make_request(
     page: int = 1,
     per_page: int = 20,
 ) -> bytes:
-    """통합 검색어 및 세부 필드 조건을 포함한 SSV 요청 생성."""
-    kw = keyword.strip()
-    hint = _classify_keyword(kw) if kw else {}
-    req_code = (code.strip().upper() or hint.get('mcatCd', ''))
-
-    # 세부 항목을 직접 입력하지 않고 통합 검색어만 넣은 경우 첫 단어를 품목명 힌트로 전달
-    first_tok = kw.split()[0] if (kw and not hint and not any([code, item_name, spec_name, maker_name, importer_name])) else ''
-    req_item = item_name.strip() or first_tok
-    req_spec = spec_name.strip()
-    req_maker = maker_name.strip()
-    req_importer = importer_name.strip()
-
+    """치료재료코드 / 품목명 / 규격 / 제조회사 / 수입(판매)업소 조건을 포함한 SSV 요청 생성."""
     names = [
         'mcatCd', 'itmNm', 'nomNm', 'engNm', 'mnfEntpNm', 'impEntpNm',
         'tmcatPayTpCd', 'currentPage', 'recordCountPerPage', 'firstIndex',
         'totCnt', 'rvcCnt', 'addLastIndex',
     ]
     values = [
-        req_code,
-        req_item,
-        req_spec,
+        code.strip().upper(),
+        item_name.strip(),
+        spec_name.strip(),
         '',
-        req_maker,
-        req_importer,
+        maker_name.strip(),
+        importer_name.strip(),
         '',
         str(page),
         str(per_page),
@@ -155,20 +134,18 @@ def _norm_text(val: object) -> str:
 
 def filter_rows(
     rows: list[dict[str, str]],
-    keyword: str = '',
     code: str = '',
     item_name: str = '',
     spec_name: str = '',
     maker_name: str = '',
     importer_name: str = '',
 ) -> list[dict[str, str]]:
-    """통합 검색어(전체 항목 대상, 공백 구분 AND 검색) 및 상세 필드 조건 필터링."""
-    tokens = [_norm_text(t) for t in keyword.strip().split() if t.strip()]
-    c_q = _norm_text(code)
-    i_q = _norm_text(item_name)
-    s_q = _norm_text(spec_name)
-    m_q = _norm_text(maker_name)
-    imp_q = _norm_text(importer_name)
+    """세부 항목 조건(공백 구분 AND 부분일치) 필터링."""
+    c_tokens = [_norm_text(t) for t in code.strip().split() if t.strip()]
+    i_tokens = [_norm_text(t) for t in item_name.strip().split() if t.strip()]
+    s_tokens = [_norm_text(t) for t in spec_name.strip().split() if t.strip()]
+    m_tokens = [_norm_text(t) for t in maker_name.strip().split() if t.strip()]
+    imp_tokens = [_norm_text(t) for t in importer_name.strip().split() if t.strip()]
 
     matched: list[dict[str, str]] = []
     for row in rows:
@@ -178,20 +155,15 @@ def filter_rows(
         row_maker = _norm_text(row.get('mnfEntpNm'))
         row_importer = _norm_text(row.get('impEntpNm'))
 
-        if tokens:
-            haystack = ' | '.join(_norm_text(v) for v in row.values() if v)
-            if not all(tok in haystack for tok in tokens):
-                continue
-
-        if c_q and c_q not in row_code:
+        if c_tokens and not all(tok in row_code for tok in c_tokens):
             continue
-        if i_q and i_q not in row_item:
+        if i_tokens and not all(tok in row_item for tok in i_tokens):
             continue
-        if s_q and s_q not in row_spec:
+        if s_tokens and not all(tok in row_spec for tok in s_tokens):
             continue
-        if m_q and m_q not in row_maker:
+        if m_tokens and not all(tok in row_maker for tok in m_tokens):
             continue
-        if imp_q and imp_q not in row_importer:
+        if imp_tokens and not all(tok in row_importer for tok in imp_tokens):
             continue
         matched.append(row)
     return matched
@@ -217,7 +189,6 @@ def view_table(items: list[dict]) -> pd.DataFrame:
 
 @st.cache_data(ttl=180, show_spinner=False)
 def direct_lookup(
-    keyword: str = '',
     code: str = '',
     item_name: str = '',
     spec_name: str = '',
@@ -226,7 +197,6 @@ def direct_lookup(
     page: int = 1,
 ) -> tuple[list[dict], dict]:
     payload = make_request(
-        keyword=keyword,
         code=code,
         item_name=item_name,
         spec_name=spec_name,
@@ -253,7 +223,6 @@ def direct_lookup(
 
 
 def official_lookup(
-    keyword: str = '',
     code: str = '',
     item_name: str = '',
     spec_name: str = '',
@@ -268,16 +237,13 @@ def official_lookup(
         raise ValueError('공식 OpenAPI 인증키가 비어 있습니다.')
     import requests
 
-    hint = _classify_keyword(keyword) if keyword.strip() else {}
-    req_code = code.strip().upper() or hint.get('mcatCd', '')
-
     params: dict[str, str | int] = {
         'ServiceKey': unquote(key),
         'pageNo': 1,
         'numOfRows': 100,
     }
-    if req_code:
-        params['mcatCd'] = req_code
+    if code.strip():
+        params['mcatCd'] = code.strip().upper()
     if item_name.strip():
         params['itmNm'] = item_name.strip()
     if spec_name.strip():
@@ -297,7 +263,6 @@ def official_lookup(
              for item in root.findall('.//item')]
     items = filter_rows(
         items,
-        keyword=keyword,
         code=code,
         item_name=item_name,
         spec_name=spec_name,
@@ -306,6 +271,13 @@ def official_lookup(
     )
     count = _to_int(root.findtext('.//totalCount'))
     return items, count
+
+
+def reset_search_state() -> None:
+    """모든 검색 입력창과 조회 결과를 초기화."""
+    for key in ('in_code', 'in_item', 'in_spec', 'in_maker', 'in_importer', 'in_refine'):
+        st.session_state[key] = ''
+    st.session_state.pop('search_query', None)
 
 
 st.set_page_config(page_title='HISMEDI 치료재료 이력 직접조회', layout='wide')
@@ -323,51 +295,48 @@ st.markdown("""<style>
 }
 </style>""", unsafe_allow_html=True)
 st.markdown('### 심평원 치료재료대정보 · 현재 정보 및 변경이력')
-st.caption('코드 · 품목명 · 규격 · 제조회사 · 수입(판매)업소 · 재질 등 전체 항목 통합검색 지원')
+st.caption('치료재료코드 · 품목명 · 규격 · 제조회사 · 수입(판매)업소 항목별 조회 및 초기화 지원')
+
+# 세션 키 기본값 보장
+for _k in ('in_code', 'in_item', 'in_spec', 'in_maker', 'in_importer'):
+    st.session_state.setdefault(_k, '')
 
 with st.form('lookup_form'):
-    c_main, c_pages, c_btn = st.columns([4.5, 1.5, 1.3], vertical_alignment='bottom')
-    with c_main:
-        keyword_in = st.text_input(
-            '통합 검색어 (전체 항목 대상)',
-            value='',
-            max_chars=120,
-            placeholder='코드, 품목명, 규격, 제조사, 수입업소, 재질 등 무엇이든 입력 (띄어쓰기로 다중 조건 검색 가능)',
-        )
-    with c_pages:
+    f1, f2, f3, f4, f5 = st.columns(5)
+    with f1:
+        st.text_input('치료재료코드', key='in_code', max_chars=32, placeholder='예: A1234567')
+    with f2:
+        st.text_input('품목명', key='in_item', max_chars=100, placeholder='예: 카테터')
+    with f3:
+        st.text_input('규격', key='in_spec', max_chars=100, placeholder='예: 5FR')
+    with f4:
+        st.text_input('제조회사', key='in_maker', max_chars=100, placeholder='예: 메드트로닉')
+    with f5:
+        st.text_input('수입(판매)업소', key='in_importer', max_chars=100, placeholder='예: 한국존슨앤드존슨')
+
+    b_pages, b_search, b_reset, _spacer = st.columns([1.8, 1.5, 1.2, 4.5], vertical_alignment='bottom')
+    with b_pages:
         max_pages_in = st.selectbox(
-            '최대 조회 페이지 (20건/페이지)',
+            '최대 조회 페이지 (20건/p)',
             options=[3, 5, 10, 20, 40],
             index=1,
-            help='전체 건수가 많을 때 멈춤을 방지하기 위해 조회 페이지 수를 제한합니다.',
+            help='코드 외 항목으로 검색 시 조회할 최대 페이지 수입니다.',
         )
-    with c_btn:
+    with b_search:
         submit = st.form_submit_button('조회하기', type='primary', use_container_width=True)
+    with b_reset:
+        reset_clicked = st.form_submit_button('초기화', on_click=reset_search_state, use_container_width=True)
 
-    with st.expander('세부 항목별 조건 추가 (선택)'):
-        f1, f2, f3, f4, f5 = st.columns(5)
-        with f1:
-            code_in = st.text_input('치료재료코드', value='', max_chars=32, placeholder='예: A1234567')
-        with f2:
-            item_in = st.text_input('품목명', value='', max_chars=100, placeholder='예: 카테터')
-        with f3:
-            spec_in = st.text_input('규격', value='', max_chars=100, placeholder='예: 5FR')
-        with f4:
-            maker_in = st.text_input('제조회사', value='', max_chars=100, placeholder='예: 메드트로닉')
-        with f5:
-            importer_in = st.text_input('수입(판매)업소', value='', max_chars=100, placeholder='예: 한국존슨앤드존슨')
-
-if submit:
+if submit and not reset_clicked:
     q_data = {
-        'keyword': keyword_in.strip(),
-        'code': code_in.strip().upper(),
-        'item_name': item_in.strip(),
-        'spec_name': spec_in.strip(),
-        'maker_name': maker_in.strip(),
-        'importer_name': importer_in.strip(),
+        'code': st.session_state['in_code'].strip().upper(),
+        'item_name': st.session_state['in_item'].strip(),
+        'spec_name': st.session_state['in_spec'].strip(),
+        'maker_name': st.session_state['in_maker'].strip(),
+        'importer_name': st.session_state['in_importer'].strip(),
     }
     if not any(q_data.values()):
-        st.error('통합 검색어 또는 세부 항목 조건을 하나 이상 입력하세요.')
+        st.error('치료재료코드, 품목명, 규격, 제조회사, 수입(판매)업소 중 하나 이상을 입력하세요.')
     else:
         st.session_state['search_query'] = q_data
         st.session_state['max_pages'] = int(max_pages_in)
@@ -388,7 +357,7 @@ if query:
         else:
             total = meta.get('total') or len(rows)
             all_rows = list(rows)
-            has_exact_code = bool(query['code'] or _classify_keyword(query['keyword']).get('mcatCd'))
+            has_exact_code = bool(query['code'])
             effective_cap = 26 if has_exact_code else page_limit
             target_last_page = min(effective_cap, (total + 19) // 20)
 
@@ -423,8 +392,8 @@ if query:
 
             if not all_rows:
                 st.warning(
-                    f'조회한 {target_last_page}개 페이지(총 {len(rows) if target_last_page == 1 else "수집"}건) 내에서 '
-                    '입력한 검색어와 정확히 일치하는 항목이 없습니다. 최대 조회 페이지를 늘리거나 세부 항목을 지정해 보세요.'
+                    f'조회한 {target_last_page}개 페이지 내에서 입력한 조건과 일치하는 항목이 없습니다. '
+                    '최대 조회 페이지를 늘리거나 검색어를 더 구체적으로 입력해 보세요.'
                 )
             else:
                 df = view_table(all_rows)
@@ -433,7 +402,11 @@ if query:
                     f'(조회 페이지: {target_last_page}p / 서버 보고 전체: {total:,}건)'
                 )
 
-                refine = st.text_input('결과 내 재검색 (현재 조회된 표에서 즉시 필터링)', value='', placeholder='추가 키워드 입력...')
+                refine = st.text_input(
+                    '결과 내 재검색 (현재 조회된 표에서 즉시 필터링)',
+                    key='in_refine',
+                    placeholder='추가 키워드 입력...',
+                )
                 if refine.strip():
                     ref_tokens = [_norm_text(t) for t in refine.strip().split() if t.strip()]
                     mask = df.apply(
