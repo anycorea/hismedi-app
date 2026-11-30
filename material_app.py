@@ -278,6 +278,12 @@ def render_style():
     [data-testid="stMain"] [class*="st-key-hm_section_tab_"] button:hover {
         border-color:#2879bc!important;background:#e7f1fc!important;
     }
+    /* Keyboard/mouse focus must not resemble the persistent selected tab. */
+    [data-testid="stMain"] [class*="st-key-hm_section_tab_"]:not([class*="st-key-hm_section_tab_active_"]) button:focus,
+    [data-testid="stMain"] [class*="st-key-hm_section_tab_"]:not([class*="st-key-hm_section_tab_active_"]) button:focus-visible {
+        background:#f0f5fb!important;color:#264766!important;
+        border-color:#cbd8e7!important;box-shadow:none!important;
+    }
     [data-testid="stMain"] [class*="st-key-hm_section_tab_"] button p {
         font-size:18px!important;font-weight:750!important;color:inherit!important;
         white-space:normal!important;word-break:keep-all!important;
@@ -407,6 +413,9 @@ def section_tab_buttons(section: str, labels: list[str]) -> str:
                         # A Streamlit button already causes a rerun. Avoid a second
                         # rerun that can preserve a stale, clipped scroll position.
                         st.session_state[state_key] = label
+                        # Update the active container on the same click; otherwise
+                        # the newly selected page appears with the previous tab highlighted.
+                        st.rerun()
     st.divider()
     return st.session_state[state_key]
 

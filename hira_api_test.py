@@ -61,9 +61,13 @@ def make_request(
     per_page: int = 20,
 ) -> bytes:
     """통합 검색어 및 세부 필드 조건을 포함한 SSV 요청 생성."""
-    hint = _classify_keyword(keyword) if keyword.strip() else {}
+    kw = keyword.strip()
+    hint = _classify_keyword(kw) if kw else {}
     req_code = (code.strip().upper() or hint.get('mcatCd', ''))
-    req_item = item_name.strip()
+
+    # 세부 항목을 직접 입력하지 않고 통합 검색어만 넣은 경우 첫 단어를 품목명 힌트로 전달
+    first_tok = kw.split()[0] if (kw and not hint and not any([code, item_name, spec_name, maker_name, importer_name])) else ''
+    req_item = item_name.strip() or first_tok
     req_spec = spec_name.strip()
     req_maker = maker_name.strip()
     req_importer = importer_name.strip()
@@ -240,7 +244,7 @@ def direct_lookup(
             'User-Agent': 'HISMEDI-SSV-Connection-Test/1.0',
         },
     )
-    with urllib.request.urlopen(req, timeout=18) as resp:
+    with urllib.request.urlopen(req, timeout=10) as resp:
         body = resp.read(2_000_000)
     rows, meta = parse_ssv(body)
     if meta.get('error_code') not in (None, '', '0'):
@@ -322,13 +326,20 @@ st.markdown('### 심평원 치료재료대정보 · 현재 정보 및 변경이�
 st.caption('코드 · 품목명 · 규격 · 제조회사 · 수입(판매)업소 · 재질 등 전체 항목 통합검색 지원')
 
 with st.form('lookup_form'):
-    c_main, c_btn = st.columns([5, 1.3], vertical_alignment='bottom')
+    c_main, c_pages, c_btn = st.columns([4.5, 1.5, 1.3], vertical_alignment='bottom')
     with c_main:
         keyword_in = st.text_input(
             '통합 검색어 (전체 항목 대상)',
             value='',
             max_chars=120,
             placeholder='코드, 품목명, 규격, 제조사, 수입업소, 재질 등 무엇이든 입력 (띄어쓰기로 다중 조건 검색 가능)',
+        )
+    with c_pages:
+        max_pages_in = st.selectbox(
+            '최대 조회 페이지 (20건/페이지)',
+            options=[3, 5, 10, 20, 40],
+            index=1,
+            help='전체 건수가 많을 때 멈춤을 방지하기 위해 조회 페이지 수를 제한합니다.',
         )
     with c_btn:
         submit = st.form_submit_button('조회하기', type='primary', use_container_width=True)
@@ -359,15 +370,18 @@ if submit:
         st.error('통합 검색어 또는 세부 항목 조건을 하나 이상 입력하세요.')
     else:
         st.session_state['search_query'] = q_data
+        st.session_state['max_pages'] = int(max_pages_in)
 
 query = st.session_state.get('search_query')
+page_limit = int(st.session_state.get('max_pages', 5))
+
 if query:
     label_parts = [v for v in query.values() if v]
     query_label = '_'.join(label_parts) or 'result'
     safe_filename = re.sub(r'[^A-Za-z0-9가-힣_-]+', '_', query_label)[:60]
 
     try:
-        with st.spinner('심평원 업무포털 직접조회 중...'):
+        with st.spinner('심평원 업무포털 1페이지 조회 중...'):
             rows, meta = direct_lookup(**query, page=1)
         if not rows:
             st.warning('통신은 성공했지만 조회된 이력이 없습니다.')
@@ -375,14 +389,25 @@ if query:
             total = meta.get('total') or len(rows)
             all_rows = list(rows)
             has_exact_code = bool(query['code'] or _classify_keyword(query['keyword']).get('mcatCd'))
-            max_pages = 26 if has_exact_code else 60
-            if total > len(all_rows):
-                st.info(f'전체 {total}건 중 첫 {len(all_rows)}건을 받았습니다. 추가 페이지를 조회합니다.')
-                for pg in range(2, min(max_pages, (total + 19) // 20 + 1)):
-                    nxt, _ = direct_lookup(**query, page=pg)
+            effective_cap = 26 if has_exact_code else page_limit
+            target_last_page = min(effective_cap, (total + 19) // 20)
+
+            if target_last_page >= 2:
+                status_box = st.empty()
+                prog_bar = st.progress(0.0)
+                for idx, pg in enumerate(range(2, target_last_page + 1), start=1):
+                    status_box.info(f'서버 보고 {total:,}건 중 추가 페이지 조회 중... ({pg}/{target_last_page} 페이지)')
+                    try:
+                        nxt, _ = direct_lookup(**query, page=pg)
+                    except (TimeoutError, urllib.error.URLError):
+                        st.warning(f'{pg}페이지 응답 지연으로 그 이전까지 수집된 {len(all_rows)}건으로 결과를 표시합니다.')
+                        break
                     if not nxt:
                         break
                     all_rows.extend(nxt)
+                    prog_bar.progress(idx / max(1, target_last_page - 1))
+                status_box.empty()
+                prog_bar.empty()
 
             all_rows = filter_rows(all_rows, **query)
 
@@ -397,10 +422,16 @@ if query:
             all_rows.sort(key=lambda x: (x.get('adtStaDd', ''), x.get('mcatCd', '')), reverse=True)
 
             if not all_rows:
-                st.warning('조회된 데이터 중 입력한 검색어와 일치하는 항목이 없습니다.')
+                st.warning(
+                    f'조회한 {target_last_page}개 페이지(총 {len(rows) if target_last_page == 1 else "수집"}건) 내에서 '
+                    '입력한 검색어와 정확히 일치하는 항목이 없습니다. 최대 조회 페이지를 늘리거나 세부 항목을 지정해 보세요.'
+                )
             else:
                 df = view_table(all_rows)
-                st.success(f'업무포털 직접조회 성공 · 검색결과 {len(df)}건' + (f' (서버 보고 {total}건)' if total else ''))
+                st.success(
+                    f'조회 완료 · 일치 항목 {len(df)}건 '
+                    f'(조회 페이지: {target_last_page}p / 서버 보고 전체: {total:,}건)'
+                )
 
                 refine = st.text_input('결과 내 재검색 (현재 조회된 표에서 즉시 필터링)', value='', placeholder='추가 키워드 입력...')
                 if refine.strip():
