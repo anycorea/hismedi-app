@@ -984,8 +984,8 @@ def render_requests(user):
     for r in visible:
         item=by_id.get(r['병원품목ID'],{})
         output.append({'선택':False,'신청일':date_only(r['신청일']),
-             '부서':dept_names.get(r['부서코드'],r['부서코드']),
-             '신청자':emp_names.get(r['신청자사번'],r['신청자사번']),
+             '부서':dept_names.get(r['부서코드'],'부서명 미등록'),
+             '신청자':emp_names.get(r['신청자사번'],'직원명 미등록'),
              '품명':item.get('관리품명',''),'규격':item.get('관리규격',''),
              '신청수량':r['신청수량'],'단위':r['신청단위'],
              '상태':r['처리상태'],'출고수량':r.get('출고수량',''),
@@ -1335,32 +1335,61 @@ def initialize_master_if_needed(users,headers):
     st.stop()
 
 
-def render_dashboard(user):
-    render_header('병원 치료재료 · 부서별 물품관리')
-    _,items=catalog();_,requests=load_requests();_,stock=load_inventory()
-    depts=set(department_options(user).values())
-    is_master=user.get('권한','').upper()=='MASTER' and not st.session_state.get('preview_user')
-    req=[r for r in requests if is_master or r['부서코드'] in depts]
-    a,b,c,d=st.columns(4)
-    a.metric('병원 품목',len(items))
-    b.metric('신청 대기',sum(r['처리상태']=='신청' for r in req))
-    c.metric('수령 대기',sum(r['처리상태']=='출고' for r in req))
-    d.metric('부서 재고',sum(r['부서코드'] in depts for r in stock))
+def render_workspace_header(user):
+    """Compact summary in the same row as the title; no separate dashboard panel."""
+    _, items = catalog()
+    _, requests = load_requests()
+    _, stock = load_inventory()
+    allowed = set(department_options(user).values())
+    is_master = user.get('권한','').upper() == 'MASTER' and not st.session_state.get('preview_user')
+    req = [r for r in requests if is_master or r.get('부서코드') in allowed]
+    holdings = [r for r in stock if is_master or r.get('부서코드') in allowed]
+    heading, a, b, c, d = st.columns([4.3,1.2,1.2,1.2,1.25], vertical_alignment='center',gap='small')
+    with heading:
+        st.markdown('### HISMEDI 물품관리')
+        st.caption('병원 통합품목 · 신청/처리 · 재고')
+    a.metric('전체 품목',f'{len(items):,}')
+    b.metric('신청 대기',f"{sum(r.get('처리상태')=='신청' for r in req):,}")
+    c.metric('수령 대기',f"{sum(r.get('처리상태') in ('승인','출고') for r in req):,}")
+    d.metric('재고 품목',f'{len(holdings):,}')
     if is_master:
         _,changes=load('HIRA_Change')
-        pending=[r for r in changes if r.get('상태')=='대기']
+        pending=sum(r.get('상태')=='대기' for r in changes)
         if pending:
-            st.warning(f'심평원 상한금액 변경 승인 대기 {len(pending)}건이 있습니다. 왼쪽 「심평원 변경검토」에서 확인해 주세요.')
-    st.divider();st.markdown('#### 최근 신청')
-    records=[]
-    by={r['병원품목ID']:r for r in items}
-    for r in sorted(req,key=lambda x:x.get('신청일',''),reverse=True)[:25]:
-        records.append({'신청일':r['신청일'][:10],'부서':r['부서코드'],'품명':by.get(r['병원품목ID'],{}).get('관리품명',''),
-                        '신청수량':r['신청수량'],'신청단위':r['신청단위'],'처리상태':r['처리상태']})
-    if records:st.dataframe(pd.DataFrame(records),hide_index=True,use_container_width=True)
-    else:st.info('신청 기록이 없습니다.')
+            st.info(f'심평원 변경 승인대기 {pending}건 · 시스템관리 → 심평원 변경검토에서 처리')
+
+
+def render_workspace(user):
+    render_workspace_header(user)
+    sections=['품목 조회·신청','신청·처리','재고']
+    chosen=st.radio('물품관리 업무',sections,horizontal=True,key='workspace_section',label_visibility='collapsed')
     st.divider()
-    render_catalog(user, embedded=True)
+    if chosen=='품목 조회·신청':
+        render_catalog(user,embedded=True)
+        st.markdown('')
+        with st.expander('물품 신청하기 (선택한 품목 신청)',expanded=False):
+            render_request_new(user)
+        if user.get('권한','').upper()=='MASTER' and not st.session_state.get('preview_user'):
+            with st.expander('MASTER 품목 등록·수정 · 사용중지',expanded=False):
+                render_master_catalog()
+    elif chosen=='신청·처리':
+        new,manage=st.tabs(['물품 신청','신청·승인·수령 현황'])
+        with new:render_request_new(user)
+        with manage:render_requests(user)
+    else:
+        render_inventory(user)
+
+
+def render_system_management():
+    must_master()
+    st.markdown('### 시스템관리')
+    section=st.radio('관리업무',['직원·부서','심평원 변경검토'],horizontal=True,key='system_area')
+    if section=='직원·부서':
+        tab1,tab2=st.tabs(['직원 관리','부서 관리'])
+        with tab1:render_employee_admin()
+        with tab2:render_department_admin()
+    else:
+        render_hira_changes()
 
 
 def main():
@@ -1420,9 +1449,8 @@ def main():
     display_user=preview_options.get(preview,user)
     is_preview=preview in preview_options
     if preview and not is_preview:st.session_state.pop('preview_user',None)
-    menu=['물품관리 현황','물품 신청','신청·출고·수령 현황','재고관리','내 정보']
-    if real_master and not is_preview:
-        menu+=['MASTER 품목관리','부서 관리','직원 관리','심평원 변경검토']
+    menu=['물품관리','내 정보']
+    if real_master and not is_preview:menu.insert(1,'시스템관리')
     with st.sidebar:
         if BUILDING_FILE.is_file():
             left,col,right=st.columns([.7,1,.7])
@@ -1448,15 +1476,9 @@ def main():
                     st.session_state.preview_user=pick;st.session_state.pop('cart',None);st.session_state.nav=menu[0];st.rerun()
     choice=st.session_state.nav
     try:
-        if choice=='물품관리 현황':render_dashboard(display_user)
-        elif choice=='물품 신청':render_request_new(display_user)
-        elif choice=='신청·출고·수령 현황':render_requests(display_user)
-        elif choice=='재고관리':render_inventory(display_user)
+        if choice=='물품관리':render_workspace(display_user)
+        elif choice=='시스템관리' and real_master and not is_preview:render_system_management()
         elif choice=='내 정보':render_personal(display_user)
-        elif choice=='MASTER 품목관리':render_master_catalog()
-        elif choice=='부서 관리':render_department_admin()
-        elif choice=='직원 관리':render_employee_admin()
-        elif choice=='심평원 변경검토':render_hira_changes()
     except (ValueError,PermissionError) as exc:st.error(str(exc))
     except Exception as exc:
         LOGGER.exception('HISMEDI workflow error')
