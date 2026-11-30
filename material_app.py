@@ -512,34 +512,53 @@ def render_master_catalog():
     pressed_lookup=cy.button('공식 API 검색',use_container_width=True)
     if pressed_lookup:
         try:
-            recs,total,has_next=official_search(search_word,search_mode,page)
+            if search_mode == '심평원 코드':
+                recs,total,has_next=official_search(search_word,search_mode,page)
+                origin='live'
+            else:
+                recs,total,has_next=local_hira_search(search_word,search_mode,page)
+                origin='index'
             st.session_state['hira_register_results']=recs
             st.session_state['hira_register_query']=(search_mode,search_word.strip(),page)
-            st.session_state['hira_register_meta']=(total,has_next)
+            st.session_state['hira_register_meta']=(total,has_next,origin)
             st.session_state.pop('hira_register_selected',None)
         except Exception as exc:
             st.session_state.pop('hira_register_results',None)
-            st.error(f'조회 실패: {str(exc)[:220]}')
+            st.error(f'검색 실패: {str(exc)[:200]}')
     recs=st.session_state.get('hira_register_results',[])
-    chosen=None
     if st.session_state.get('hira_register_query')==(search_mode,search_word.strip(),page):
-        total,has_next=st.session_state.get('hira_register_meta',(None,False))
-        st.caption(f'공식 API 검색 결과 {len(recs):,}건 · {page}페이지'+(f' / 전체 {total:,}건' if total is not None else ''))
-        if has_next:st.info('더 많은 결과가 있습니다. 페이지 번호를 바꾸고 검색 버튼을 눌러주세요.')
+        total,has_next,origin=st.session_state.get('hira_register_meta',(None,False,'index'))
+        if origin == 'index':
+            st.caption(f'공식 2026-11-01 목록 빠른 검색 · {len(recs):,}건 표시 · {page}페이지'+(f' / 전체 {total:,}건' if total is not None else '')+' · 품목 선택 시 최신 공식 API 확인')
+        else:
+            st.caption(f'심평원 공식 API 검색 결과 {len(recs):,}건 · {page}페이지'+(f' / 전체 {total:,}건' if total is not None else ''))
+        if has_next: st.info('더 많은 결과가 있습니다. 페이지 번호를 바꾸고 검색하세요.')
         if recs:
-            # Row selection uses index rather than code, preserving same-code/different-spec records.
             displayed=hira_result_frame(recs)
+            select_key='hira_reg_results_'+hashlib.md5((search_mode+search_word+str(page)).encode()).hexdigest()[:12]
             event=st.dataframe(displayed,hide_index=True,use_container_width=True,height=300,
-                on_select='rerun',selection_mode='single-row',key='hira_reg_results_'+hashlib.md5((search_mode+search_word).encode()).hexdigest()[:12])
+                on_select='rerun',selection_mode='single-row',key=select_key)
             selected=event.selection.rows
             if selected:
                 chosen=recs[selected[0]]
                 st.dataframe(pd.DataFrame([hira_official_fields(chosen)]),hide_index=True,use_container_width=True)
-                if st.button('선택한 공식정보를 신규 품목 입력칸에 적용'):
-                    st.session_state['hira_register_selected']=hira_official_fields(chosen)
-                    st.session_state['hira_register_selected_query']=(search_mode,search_word.strip(),page)
-                    st.rerun()
-        else:st.info('공식 API 검색 결과가 없습니다. 검색어를 변경해 주세요.')
+                if st.button('선택 품목 최신 공식정보 확인 후 적용',type='primary'):
+                    try:
+                        must_master()
+                        if origin=='index':
+                            current=official_lookup(chosen['mcatCd'])
+                            selected_record=verified_index_selection(chosen,current)
+                        else:
+                            current=official_lookup(chosen['mcatCd'])
+                            selected_record=verified_index_selection(chosen,current)
+                        st.session_state['hira_register_selected']=hira_official_fields(selected_record)
+                        st.session_state['hira_register_selected_query']=(search_mode,search_word.strip(),page)
+                        st.success('현재 공식정보 검증 완료. 신규 품목 입력칸에 적용했습니다.')
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f'최신 공식정보를 확인하지 못해 자동입력을 중단했습니다: {str(exc)[:160]}')
+        else:
+            st.info('검색 결과가 없습니다. 다른 품명 또는 업체명으로 검색해 주세요.')
     selected_hira=(st.session_state.get('hira_register_selected',{})
         if not target and st.session_state.get('hira_register_selected_query')==(search_mode,search_word.strip(),page) else {})
     categories=sorted({r.get('대분류','') for r in items if r.get('대분류')})
@@ -835,6 +854,64 @@ def official_search(query: str, search_by: str = '품명', page: int = 1):
         unique[k]=record
     return list(unique.values()),total, bool(total is not None and page*30<total)
 
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def local_hira_catalog():
+    """One small local index; NEVER treat its 2026-11 snapshot as current official pricing."""
+    filepath=BASE_DIR/'hira_catalog_index.csv'
+    if not filepath.is_file():
+        raise ValueError('hira_catalog_index.csv가 없습니다. GitHub 루트에 색인 파일을 올려주세요.')
+    frame=pd.read_csv(filepath,dtype=str,keep_default_na=False,encoding='utf-8-sig')
+    needed={'mcatCd','itmNm','nomNm','mnfEntpNm','impEntpNm','mxUnprc','adtStaDd','adtEndDd'}
+    if not needed.issubset(frame.columns):raise ValueError('공식 검색 색인의 컬럼 구조를 확인해 주세요.')
+    frame['_search_name']=frame['itmNm'].str.casefold()
+    frame['_search_maker']=(frame['mnfEntpNm']+' '+frame['impEntpNm']).str.casefold()
+    return frame
+
+def local_hira_search(query: str, mode: str='품명', page: int=1):
+    """Local substring search, zero remote requests; each result keeps its original specification."""
+    q=safe_str(query).casefold()
+    if len(q)<2:raise ValueError('검색어는 2글자 이상 입력해 주세요.')
+    if mode not in ('품명','수입(판매)업소'):raise ValueError('지원하지 않는 검색 방식입니다.')
+    df=local_hira_catalog()
+    search_col='_search_name' if mode=='품명' else '_search_maker'
+    tokens=q.split()
+    mask=pd.Series(True,index=df.index)
+    for token in tokens:
+        mask &= df[search_col].str.contains(re.escape(token),regex=True,na=False)
+    found=df.loc[mask]
+    # Keep all different specifications; drop only identical source repeats.
+    found=found.drop_duplicates(['mcatCd','itmNm','nomNm','mnfEntpNm','impEntpNm','adtStaDd','adtEndDd','mxUnprc'])
+    count=len(found)
+    start=(int(page)-1)*30
+    recs=found.iloc[start:start+30].drop(columns=['_search_name','_search_maker']).to_dict('records')
+    return recs,count,start+30<count
+
+def verified_index_selection(chosen, official_records):
+    """Only use a currently effective authoritative row matched to chosen code/spec/product."""
+    import datetime as _dt
+    today=_dt.date.today().isoformat()
+    def standard(v):return re.sub(r'[^a-z0-9가-힣]','',safe_str(v).casefold())
+    wanted_code=safe_str(chosen.get('mcatCd')).upper()
+    wanted_name=standard(chosen.get('itmNm'))
+    wanted_spec=standard(chosen.get('nomNm'))
+    wanted_maker=standard(chosen.get('mnfEntpNm'))
+    options=[]
+    for r in official_records:
+        if safe_str(r.get('mcatCd')).upper()!=wanted_code:continue
+        start=hira_normalized_date(r.get('adtStaDd',''))
+        end=hira_normalized_date(r.get('adtEndDd',''))
+        if start and start>today:continue
+        if end and not end.startswith('9999') and end<today:continue
+        if standard(r.get('itmNm'))!=wanted_name:continue
+        # Both '전규격' and concrete specs must match the selected row rather than guessed conversion.
+        if standard(r.get('nomNm'))!=wanted_spec:continue
+        if wanted_maker and standard(r.get('mnfEntpNm')) != wanted_maker:continue
+        options.append(r)
+    unique={tuple(safe_str(r.get(k)) for k in ('mcatCd','itmNm','nomNm','mnfEntpNm','adtStaDd','adtEndDd','mxUnprc')):r for r in options}
+    if len(unique)!=1:
+        raise ValueError(f'현행 공식자료에서 동일 품명·규격의 확정 기록 {len(unique)}건. 자동연결하지 않고 검토가 필요합니다.')
+    return next(iter(unique.values()))
 
 def official_lookup(code: str):
     """Full-code history for safe price comparison, independent of paged name search."""
