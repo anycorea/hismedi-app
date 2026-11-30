@@ -176,6 +176,26 @@ def pack_details(row, *, strict=False):
     return unit,base,factor
 
 
+def infer_inventory_unit(unit: str, existing_base: str = "", factor: int = 1) -> str:
+    """Keep established inventory units. New boxed items use EA as the counting unit.
+
+    Non-box composite units must not be guessed to be EA when factor > 1.
+    """
+    unit = safe_str(unit).upper().strip()
+    existing_base = safe_str(existing_base).upper().strip()
+    if not unit:
+        return ""
+    if existing_base and existing_base != unit:
+        return existing_base
+    if existing_base == unit and factor == 1:
+        return existing_base
+    if unit in ("BOX", "PACK", "BAG", "CASE"):
+        return "EA"
+    if factor > 1:
+        raise ValueError('이 품목은 낱개 기준단위가 불명확합니다. 기존 데이터 확인 후 환산수량을 설정해 주세요.')
+    return existing_base or unit
+
+
 def show_pack(row):
     try:
         unit,base,factor=pack_details(row)
@@ -564,11 +584,15 @@ def render_master_catalog():
             c1,c2=st.columns(2)
             spec=c1.text_input('병원 관리규격 *', value=selected.get('관리규격',''))
             unit=c2.text_input('관리단위 *', value=unit0, help='예: EA, BOX, PACK, SET')
-            c1,c2=st.columns(2)
-            base=c1.text_input('재고기준단위 *',value=base0,help='예: 1 BOX=20 EA라면 EA')
-            factor=c2.number_input('관리단위 1개당 재고수량',min_value=1,max_value=100000000,
-                                    value=max(1,factor_number),step=1)
-            st.caption(f'예시 환산: 1 {unit or "?"} = {factor:,} {base or "?"}')
+            factor=st.number_input('관리단위당 수량',min_value=1,max_value=100000000,
+                                   value=max(1,factor_number),step=1,
+                                   help='예: 1 BOX에 20EA이면 20. 부서 재고 합계가 아닙니다.')
+            try:
+                base=infer_inventory_unit(unit,base0,int(factor))
+                st.caption(f'자동 환산: 1 {unit or "?"} = {factor:,} {base or "?"} · 부서별 재고는 별도 관리')
+            except ValueError as exc:
+                base=''
+                st.warning(str(exc))
             c1,c2,c3=st.columns(3)
             major=c1.text_input('대분류',value=selected.get('대분류',''))
             middle=c2.text_input('중분류',value=selected.get('중분류',''))
@@ -703,10 +727,15 @@ def render_master_catalog():
         name=a.text_input('관리품명 *',value=defaults.get('관리품명') or selected_hira.get('Hira_품명',''))
         spec=b.text_input('관리규격 *',value=defaults.get('관리규격') or selected_hira.get('Hira_규격',''))
         unit=c.text_input('관리단위 *',value=defaults.get('관리단위') or selected_hira.get('Hira_단위','EA'))
-        a,b=st.columns(2)
-        base=a.text_input('재고기준단위 *',value=defaults.get('재고기준단위') or ('EA' if (defaults.get('관리단위') or selected_hira.get('Hira_단위','EA')).upper()=='BOX' else (defaults.get('관리단위') or selected_hira.get('Hira_단위','EA'))))
-        factor=b.number_input('관리단위 1개당 재고수량 *',min_value=1,max_value=100000000,value=int(defaults.get('관리단위당수량') or 1),step=1,key='master_pack_factor')
-        st.caption(f'1 {unit} = {factor:,} {base} (실제 포장규격 확인 후 저장)')
+        factor=st.number_input('관리단위당 수량 *',min_value=1,max_value=100000000,
+                               value=int(defaults.get('관리단위당수량') or 1),step=1,key='master_pack_factor',
+                               help='예: 1 BOX에 20EA이면 20. 부서 재고 합계가 아닙니다.')
+        try:
+            base=infer_inventory_unit(unit,defaults.get('재고기준단위',''),int(factor))
+            st.caption(f'자동 환산: 1 {unit or "?"} = {factor:,} {base or "?"} · 부서별 재고는 별도 관리')
+        except ValueError as exc:
+            base=''
+            st.warning(str(exc))
         a,b,c=st.columns(3)
         major=a.selectbox('대분류', ['']+categories, index=(['']+categories).index(defaults.get('대분류','')) if defaults.get('대분류','') in categories else 0)
         middle=b.text_input('중분류',value=defaults.get('중분류',''))
