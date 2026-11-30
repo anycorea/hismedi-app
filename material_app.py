@@ -503,6 +503,56 @@ def render_master_catalog():
     choice=st.selectbox('대상 품목',options,format_func=lambda x:next((item_label(r) for r in candidates if r['병원품목ID']==x),x))
     target=next((r for r in candidates if r['병원품목ID']==choice),None)
     defaults=target or {}
+    # 병원 관리정보는 심평원 공식정보와 독립적입니다. 기존 품목은 빠른 교정 화면에서 수정합니다.
+    if target:
+        st.markdown('#### 규격·단위 빠른 수정 (기존 품목)')
+        st.caption('심평원 원본 규격·단위는 수정하지 않습니다. 병원에서 실제 사용하는 관리규격·관리단위만 수정합니다.')
+        st.dataframe(pd.DataFrame([{
+            '병원품목ID':target.get('병원품목ID',''),
+            '병원 관리규격':target.get('관리규격',''), '병원 관리단위':target.get('관리단위',''),
+            '업체 규격(참고)':target.get('업체_규격',''),
+            '심평원 공식 규격(참고)':target.get('Hira_규격',''),
+            '심평원 공식 단위(참고)':target.get('Hira_단위',''),
+        }]),hide_index=True,use_container_width=True)
+        with st.form('master_quick_spec_unit'):
+            a,b=st.columns(2)
+            edit_spec=a.text_input('병원 관리규격 *',value=target.get('관리규격',''),key='quick_spec')
+            edit_unit=b.text_input('병원 관리단위 *',value=target.get('관리단위',''),key='quick_unit',help='재고·신청의 기준단위로 사용합니다. 실제 포장 단위가 달라지는 변경은 주의하세요.')
+            edit_reason=st.text_input('수정 사유',placeholder='예: 업체 규격 확인 후 교정',key='quick_reason')
+            confirm_unit=st.checkbox('단위 변경 시 기존 재고·신청에 미치는 영향을 확인했습니다.',key='quick_unit_confirm')
+            quick_save=st.form_submit_button('선택 품목 규격·단위 수정 저장',type='primary')
+        if quick_save:
+            try:
+                must_master()
+                if not edit_spec.strip() or not edit_unit.strip():
+                    raise ValueError('관리규격과 관리단위를 모두 입력하세요.')
+                if not edit_reason.strip():
+                    raise ValueError('수정 사유를 입력하세요.')
+                hh,rr=sheet_data('Hospital_Master')
+                current=next((r for r in rr if r.get('병원품목ID')==target['병원품목ID']),None)
+                if not current: raise ValueError('품목을 찾지 못했습니다. 화면을 새로고침하세요.')
+                if current.get('관리규격','')!=target.get('관리규격','') or current.get('관리단위','')!=target.get('관리단위',''):
+                    raise ValueError('다른 사용자가 규격·단위를 변경했습니다. 다시 조회해 주세요.')
+                edits={}
+                if edit_spec.strip()!=current.get('관리규격',''):edits['관리규격']=edit_spec.strip()
+                if edit_unit.strip()!=current.get('관리단위',''):edits['관리단위']=edit_unit.strip()
+                if not edits: raise ValueError('변경된 정보가 없습니다.')
+                if '관리단위' in edits:
+                    if not confirm_unit: raise ValueError('단위 변경 영향 확인에 체크해 주세요.')
+                    _,stock=sheet_data('Hospital_Stock')
+                    linked=[r for r in stock if r.get('병원품목ID')==target['병원품목ID']]
+                    # Unit is an inventory quantity dimension: never relabel an existing stock ledger silently.
+                    if linked:
+                        raise ValueError('이 품목은 부서 재고가 등록되어 있습니다. 재고 수량·단위 환산을 먼저 정리해야 하므로 단위 변경을 중단했습니다. 규격만 수정하려면 단위는 그대로 두세요.')
+                changes=dict(edits)
+                if '수정일' in hh:changes['수정일']=now()
+                if '수정자' in hh:changes['수정자']=st.session_state.employee_id
+                set_fields('Hospital_Master',current,changes,hh)
+                st.success('병원 관리규격·단위 수정 완료. 심평원 공식정보는 유지했습니다.')
+                st.rerun()
+            except (ValueError,PermissionError) as exc:st.error(str(exc))
+    else:
+        st.info('신규 품목은 아래 심평원 검색 후 관리규격·관리단위를 직접 조정하여 저장할 수 있습니다.')
     st.markdown('**심평원 공식정보 검색 (품명 우선)**')
     search_mode=st.radio('검색 기준',['품명','수입(판매)업소','심평원 코드'],horizontal=True,key='master_hira_search_mode')
     cx,cp,cy=st.columns([4,1,1],vertical_alignment='bottom')
@@ -589,6 +639,10 @@ def render_master_catalog():
             hh,rr=sheet_data('Hospital_Master')
             duplicates=[r for r in rr if normalize(r.get('관리품명'))==normalize(name) and normalize(r.get('관리규격'))==normalize(spec) and (not target or r['병원품목ID']!=target['병원품목ID'])]
             if duplicates:raise ValueError('동일한 관리품명·규격 품목이 있습니다: '+', '.join(r['병원품목ID'] for r in duplicates[:5]))
+            if target and unit.strip()!=target.get('관리단위',''):
+                _,stock_rows=sheet_data('Hospital_Stock')
+                if any(r.get('병원품목ID')==target['병원품목ID'] for r in stock_rows):
+                    raise ValueError('부서 재고가 등록된 품목의 관리단위는 바로 바꿀 수 없습니다. 재고단위·환산수량 확인이 필요합니다.')
             fields={'관리품명':name,'관리규격':spec,'관리단위':unit,'대분류':major,'중분류':middle,'사용여부':enabled,'OCS_수가코드':ocs,'OCS_표준코드':standard,'Hira_코드':hira,'업체_제품명':vendor}
             if not target and selected_hira and safe_str(hira).upper()==selected_hira.get('Hira_코드','').upper():
                 fields.update({k:v for k,v in selected_hira.items() if k in hh and v})
