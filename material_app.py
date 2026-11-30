@@ -2,6 +2,9 @@
 # 기존 material_app.py의 로그인 디자인/시작 화면을 이식했습니다.
 from __future__ import annotations
 import base64, hashlib, hmac, json, logging, re, secrets, uuid, time
+import requests
+import xml.etree.ElementTree as ET
+from urllib.parse import unquote
 from pathlib import Path
 from io import BytesIO
 from datetime import datetime, timedelta, timezone
@@ -493,14 +496,39 @@ def render_master_catalog():
     choice=st.selectbox('대상 품목',options,format_func=lambda x:next((item_label(r) for r in candidates if r['병원품목ID']==x),x))
     target=next((r for r in candidates if r['병원품목ID']==choice),None)
     defaults=target or {}
+    st.markdown('**심평원 공식코드 바로 조회**')
+    a,b=st.columns([3,1],vertical_alignment='bottom')
+    code_query=a.text_input('치료재료코드',value=target.get('Hira_코드','') if target else '',key='master_hira_lookup',placeholder='코드 입력 후 조회')
+    pressed_lookup=b.button('공식 API 조회',use_container_width=True)
+    if pressed_lookup:
+        try:
+            st.session_state['hira_register_results']=official_lookup(code_query)
+            st.session_state['hira_register_code']=safe_str(code_query).upper()
+        except Exception as exc:
+            st.session_state.pop('hira_register_results',None)
+            st.error(f'공식정보 조회 실패: {type(exc).__name__}. 코드·인증키를 확인하세요.')
+    recs=st.session_state.get('hira_register_results',[])
+    chosen=None
+    if recs and safe_str(st.session_state.get('hira_register_code'))==safe_str(code_query).upper():
+        if len(recs)>1:
+            opts=list(range(len(recs)))
+            ix=st.selectbox('동일 코드의 제품·규격을 확인하고 선택',opts,
+                format_func=lambda i:f"{recs[i].get('itmNm','')} / {recs[i].get('nomNm','')} / {recs[i].get('mnfEntpNm','')}")
+            chosen=recs[ix]
+        else:chosen=recs[0]
+        st.dataframe(pd.DataFrame([hira_official_fields(chosen)]),hide_index=True,use_container_width=True)
+        if st.button('조회 결과를 신규 품목 입력칸에 적용'):
+            st.session_state['hira_register_selected']=hira_official_fields(chosen)
+            st.rerun()
+    selected_hira=st.session_state.get('hira_register_selected',{}) if not target else {}
     categories=sorted({r.get('대분류','') for r in items if r.get('대분류')})
     with st.form('hospital_master_edit'):
         if target:st.info(f"병원품목ID {target['병원품목ID']} (변경 불가)")
         else:st.caption('새 병원품목ID는 저장 시 자동 발급')
         a,b,c=st.columns(3)
-        name=a.text_input('관리품명 *',value=defaults.get('관리품명',''))
-        spec=b.text_input('관리규격 *',value=defaults.get('관리규격',''))
-        unit=c.text_input('관리단위 *',value=defaults.get('관리단위','EA'))
+        name=a.text_input('관리품명 *',value=defaults.get('관리품명') or selected_hira.get('Hira_품명',''))
+        spec=b.text_input('관리규격 *',value=defaults.get('관리규격') or selected_hira.get('Hira_규격',''))
+        unit=c.text_input('관리단위 *',value=defaults.get('관리단위') or selected_hira.get('Hira_단위','EA'))
         a,b,c=st.columns(3)
         major=a.selectbox('대분류', ['']+categories, index=(['']+categories).index(defaults.get('대분류','')) if defaults.get('대분류','') in categories else 0)
         middle=b.text_input('중분류',value=defaults.get('중분류',''))
@@ -508,7 +536,7 @@ def render_master_catalog():
         a,b,c=st.columns(3)
         ocs=a.text_input('OCS 수가코드',value=defaults.get('OCS_수가코드',''))
         standard=b.text_input('OCS 표준코드',value=defaults.get('OCS_표준코드',''))
-        hira=c.text_input('심평원 코드',value=defaults.get('Hira_코드',''))
+        hira=c.text_input('심평원 코드',value=defaults.get('Hira_코드') or selected_hira.get('Hira_코드',''))
         vendor=st.text_input('업체 제품명',value=defaults.get('업체_제품명',''))
         note=st.text_input('비고',value=defaults.get('비고','')) if '비고' in h else ''
         agree=st.checkbox('기존 동일·유사 품목을 확인했습니다.')
@@ -522,6 +550,8 @@ def render_master_catalog():
             duplicates=[r for r in rr if normalize(r.get('관리품명'))==normalize(name) and normalize(r.get('관리규격'))==normalize(spec) and (not target or r['병원품목ID']!=target['병원품목ID'])]
             if duplicates:raise ValueError('동일한 관리품명·규격 품목이 있습니다: '+', '.join(r['병원품목ID'] for r in duplicates[:5]))
             fields={'관리품명':name,'관리규격':spec,'관리단위':unit,'대분류':major,'중분류':middle,'사용여부':enabled,'OCS_수가코드':ocs,'OCS_표준코드':standard,'Hira_코드':hira,'업체_제품명':vendor}
+            if not target and selected_hira and safe_str(hira).upper()==selected_hira.get('Hira_코드','').upper():
+                fields.update({k:v for k,v in selected_hira.items() if k in hh and v})
             if '비고' in hh:fields['비고']=note
             if target:
                 current=next((r for r in rr if r['병원품목ID']==target['병원품목ID']),None)
@@ -537,6 +567,7 @@ def render_master_catalog():
                     if key in hh:fields[key]=value
                 append_fields('Hospital_Master',fields,hh)
                 st.success(f'신규 품목 {fresh_id} 등록 완료')
+            st.session_state.pop('hira_register_selected',None)
             st.rerun()
         except (ValueError,PermissionError) as exc:st.error(str(exc))
     st.caption('동일 심평원 코드라도 다른 제품·규격은 별도 H코드로 유지할 수 있습니다. 동시 MASTER 저장은 운영 전 추가 충돌방지가 필요합니다.')
@@ -713,56 +744,68 @@ def render_requests(user):
             st.success(f'{action} 처리 완료');st.rerun()
         except (ValueError,PermissionError) as exc:st.error(str(exc))
 
-# HIRA Drive integration: scanning source workbooks only, not publishing 45,000 rows.
-# This is a MASTER-triggered check; scheduled unattended checks require a separate Actions job.
-def drive_session():
-    credentials=Credentials.from_service_account_info(dict(st.secrets['gcp_service_account']),scopes=['https://www.googleapis.com/auth/drive.readonly'])
-    return AuthorizedSession(credentials)
+# 심평원 공식 REST OpenAPI: Google Drive 원본파일은 필요하지 않습니다.
+HIRA_API_URL = 'https://apis.data.go.kr/B551182/mcatInfoService1.2/getPaymentNonPaymentList1.2'
+HIRA_API_TO_LOCAL = {
+    'Hira_코드': ('mcatCd',),
+    'Hira_품명': ('itmNm',),
+    'Hira_규격': ('nomNm',),
+    'Hira_단위': ('unit',),
+    'Hira_상한금액': ('mxUnprc',),
+    'Hira_제조회사': ('mnfEntpNm',),
+    'Hira_제조수입업소': ('impEntpNm',),
+    'Hira_중분류': ('mdivCdNm',),
+    'Hira_중분류코드': ('mdivCd',),
+    'Hira_구분': ('payTpNm','tmcatPayTpCd'),
+    'Hira_재질': ('matNm',),
+    'Hira_적용일자': ('adtStaDd',),
+    'Hira_종료일자': ('adtEndDd',),
+}
 
-def hira_files():
-    folder=st.secrets['treatments'].get('drive_folder_id','')
-    if not folder:raise ValueError('Secrets [treatments].drive_folder_id가 필요합니다.')
-    session=drive_session()
-    response=session.get('https://www.googleapis.com/drive/v3/files',params={'q':f"'{folder}' in parents and trashed = false",
-           'fields':'nextPageToken,files(id,name,size,mimeType,modifiedTime)','page_size':1000},timeout=60)
-    response.raise_for_status()
-    files=response.json().get('files',[])
-    found={}
-    for f in files:
-        name=f.get('name','')
-        if not name.lower().endswith('.xlsx'):continue
-        for typ in ('비급여','정액수가','급여'):
-            if typ in name:
-                found.setdefault(typ,[]).append(f);break
-    if any(len(found.get(t,[]))!=1 for t in ('급여','비급여','정액수가')):
-        raise ValueError('급여·비급여·정액수가 원본이 각각 정확히 1개 있어야 합니다. Drive 폴더를 확인하세요.')
-    return {k:v[0] for k,v in found.items()}
+def hira_value(raw, names):
+    for name in names:
+        value=safe_str(raw.get(name,''))
+        if value:return value
+    return ''
 
+def hira_normalized_date(value):
+    value=safe_str(value)
+    return f'{value[:4]}-{value[4:6]}-{value[6:]}' if re.fullmatch(r'\d{8}',value) else value
 
-def official_records():
-    _,items=catalog()
-    codes={r.get('Hira_코드','').strip().upper() for r in items if r.get('Hira_코드','').strip()}
-    codes|={r.get('OCS_표준코드','').strip().upper() for r in items if r.get('OCS_표준코드','').strip()}
-    files=hira_files();session=drive_session()
-    results=defaultdict(list)
-    for kind,meta in files.items():
-        response=session.get('https://www.googleapis.com/drive/v3/files/'+meta['id'],params={'alt':'media'},timeout=180)
+@st.cache_data(ttl=600,show_spinner=False)
+def official_lookup(code: str):
+    code=safe_str(code).upper()
+    if not re.fullmatch(r'[A-Z0-9-]{4,30}',code):raise ValueError('심평원 코드 형식을 확인해 주세요.')
+    key=safe_str(st.secrets['hira_api']['service_key'])
+    if not key:raise ValueError('Secrets의 [hira_api].service_key가 없습니다.')
+    output=[];total=None
+    for page in range(1,6):
+        response=requests.get(HIRA_API_URL,params={'ServiceKey':unquote(key),'mcatCd':code,
+            'pageNo':page,'numOfRows':100},timeout=(10,30))
         response.raise_for_status()
-        with pd.ExcelFile(BytesIO(response.content),engine='openpyxl') as doc:
-            for sheetname in doc.sheet_names:
-                # Ignore unstructured tabs, preserve stop/deletion statuses for review.
-                frame=pd.read_excel(doc,sheet_name=sheetname,dtype=str,keep_default_na=False)
-                frame.columns=[safe_str(x) for x in frame.columns]
-                if '코드' not in frame.columns:continue
-                frame['코드']=frame['코드'].astype(str).str.strip().str.upper()
-                sub=frame[frame['코드'].isin(codes)]
-                for row in sub.to_dict('records'):
-                    row['_급여구분']=kind
-                    row['_시트']=sheetname
-                    row['_파일']=meta['name']
-                    results[row['코드']].append(row)
-    return results
+        root=ET.fromstring(response.content)
+        error=safe_str(root.findtext('.//resultCode'))
+        if error and error not in ('00','0','NORMAL_SERVICE','INFO-000'):
+            raise RuntimeError(f'심평원 공식 API 오류: {error}')
+        found=[{node.tag.split('}')[-1]:safe_str(node.text) for node in item} for item in root.findall('.//item')]
+        output.extend(row for row in found if safe_str(row.get('mcatCd')).upper()==code)
+        count=root.findtext('.//totalCount')
+        if count and count.isdigit():total=int(count)
+        if not found or (total is not None and page*100>=total):break
+    if total is not None and total>len(output) and total>500:
+        raise ValueError('공식 API 응답이 500건을 초과합니다. 수동 확인이 필요합니다.')
+    # 공식 코드가 일치하는 결과라도 규격/제조사 등이 다르면 자동 선택하지 않습니다.
+    return output
 
+def hira_official_fields(raw):
+    return {key: (hira_normalized_date(hira_value(raw,names)) if '일자' in key else hira_value(raw,names))
+        for key,names in HIRA_API_TO_LOCAL.items()}
+
+def chosen_hira_record(raws,item=None):
+    if len(raws)==1:return raws[0]
+    if not raws:return None
+    # 복수 응답은 임의로 대표품목을 선택하지 않음.
+    return None
 
 HIRA_FIELD_MAP={
  'Hira_품명':'품명','Hira_규격':'규격','Hira_단위':'단위','Hira_상한금액':'상한금액',
@@ -779,46 +822,59 @@ def norm_price(value):
 
 def render_hira_changes():
     must_master()
-    st.subheader('심평원 공식정보 변경 검토')
-    st.caption('Drive 원본(급여·비급여·정액수가)에서 병원 보유 코드만 검색합니다. 승인 전에는 Hospital_Master를 수정하지 않습니다.')
-    if st.button('심평원 Drive 원본 대조 실행',type='primary'):
+    st.subheader('심평원 공식 API 변경 검토')
+    st.caption('Google Drive 파일 불필요 · 보유품목의 공식 API 정보를 조회합니다. 변경 승인 전까지 기존 DB는 유지됩니다.')
+    _,items=catalog()
+    lookup_codes=sorted({safe_str(r.get('Hira_코드') or r.get('OCS_표준코드')).upper()
+        for r in items if safe_str(r.get('Hira_코드') or r.get('OCS_표준코드'))})
+    lookup_codes=[code for code in lookup_codes if re.fullmatch(r'[A-Z0-9-]{4,30}',code)]
+    st.caption(f'코드가 있는 보유 품목: {len(lookup_codes):,}개 고유코드 · 한 번에 최대 30코드 조회')
+    col1,col2=st.columns([2,1])
+    with col1:
+        one=st.text_input('특정 심평원 코드 조회 (비우면 여러 품목 검사)',key='hira_chg_one')
+    with col2:
+        offset=st.number_input('일괄조회 시작 위치',min_value=0,max_value=max(0,len(lookup_codes)-1),step=30,value=0)
+    if st.button('심평원 공식 API 조회·비교',type='primary'):
         try:
-            with st.spinner('원본 파일에서 보유 코드를 대조하는 중입니다...'):
-                official=official_records()
-                h,items=catalog()
-                candidates=[];conflicts=[]
-                for item in items:
-                    code=(item.get('Hira_코드') or item.get('OCS_표준코드') or '').strip().upper()
-                    possibilities=official.get(code,[])
-                    if not possibilities:continue
-                    # A code can mean multiple official records; require human selection.
-                    if len(possibilities)>1:
-                        conflicts.append({'병원품목ID':item['병원품목ID'],'코드':code,'공식기록수':len(possibilities),
-                           '품명':item.get('관리품명','')})
+            must_master()
+            codes=[one.strip().upper()] if one.strip() else lookup_codes[int(offset):int(offset)+30]
+            change=[];conflicts=[];fail=[]
+            with st.spinner('심평원 공식 API 확인 중...'):
+                for code in codes:
+                    try: found=official_lookup(code)
+                    except Exception as e:
+                        fail.append({'코드':code,'사유':str(e)[:140]});continue
+                    related=[r for r in items if safe_str(r.get('Hira_코드') or r.get('OCS_표준코드')).upper()==code]
+                    if len(found)!=1:
+                        conflicts.append({'코드':code,'공식결과수':len(found),'대상품목':len(related),'검토':'미조회 또는 복수 공식기록'})
                         continue
-                    src=possibilities[0]
-                    for local, remote in HIRA_FIELD_MAP.items():
-                        if local not in h:continue
-                        new=safe_str(src.get(remote,''));old=safe_str(item.get(local,''))
-                        if local=='Hira_상한금액':
-                            if norm_price(old)==norm_price(new):continue
-                        elif old==new:continue
-                        if not new:continue  # never erase existing data on a blank source field
-                        candidates.append({'병원품목ID':item['병원품목ID'],'Hira_코드':code,'변경항목':local,'기존값':old,
-                           '신규값':new,'적용일자':safe_str(src.get('적용일자','')),
-                           '고시번호':safe_str(src.get('고시번호','')),'출처':src['_파일']+' / '+src['_시트']})
-                st.session_state['hira_preview']=(candidates,conflicts)
+                    official=hira_official_fields(found[0])
+                    h,_=catalog()
+                    for item in related:
+                        for field,new in official.items():
+                            if field=='Hira_코드' or field not in h or not new:continue
+                            old=safe_str(item.get(field,''))
+                            if field=='Hira_상한금액':
+                                if norm_price(old)==norm_price(new):continue
+                            elif old==new:continue
+                            change.append({'병원품목ID':item['병원품목ID'],'Hira_코드':code,
+                                '변경항목':field,'기존값':old,'신규값':new,
+                                '적용일자':official.get('Hira_적용일자',''),'고시번호':'',
+                                '출처':'심평원 공식 OpenAPI'})
+            st.session_state['hira_preview']=(change,conflicts)
+            st.session_state['hira_failed']=fail
+            st.session_state['hira_checked']=len(codes)
         except Exception as exc:
-            LOGGER.exception('HIRA check failed')
-            st.error(f'심평원 대조 실패: {type(exc).__name__} — Drive 권한/원본 파일 구조를 확인하세요.')
+            LOGGER.exception('HIRA API scan failed')
+            st.error(f'심평원 API 점검 실패: {type(exc).__name__}. Secrets·API 서비스 상태를 확인하세요.')
     if 'hira_preview' in st.session_state:
         changes,conflicts=st.session_state['hira_preview']
-        st.write(f'신규 변경 후보 {len(changes):,}건 / 복수 공식기록 확인 필요 {len(conflicts):,}품목')
-        if conflicts:
-            st.warning('같은 공식코드에 여러 기록이 있어 자동선택하지 않은 품목입니다. 규격·적용일자 확인 후 처리해야 합니다.')
-            st.dataframe(pd.DataFrame(conflicts),hide_index=True,use_container_width=True)
+        st.write(f"이번 조회 {st.session_state.get('hira_checked',0)}코드 · 변경 후보 {len(changes)}건 · 공식기록 검토 {len(conflicts)}코드")
+        if conflicts:st.dataframe(pd.DataFrame(conflicts),hide_index=True,use_container_width=True)
+        failed=st.session_state.get('hira_failed',[])
+        if failed:st.warning(f'API 오류 {len(failed)}코드. 재시도 전 내용을 확인하세요.');st.dataframe(pd.DataFrame(failed),hide_index=True)
         if changes:
-            st.dataframe(pd.DataFrame(changes[:500]),hide_index=True,use_container_width=True)
+            st.dataframe(pd.DataFrame(changes),hide_index=True,use_container_width=True)
             if st.button('변경 후보를 승인 대기 목록에 저장'):
                 try:
                     must_master()
@@ -830,7 +886,7 @@ def render_hira_changes():
                         if key in keys:continue
                         keys.add(key)
                         rec={'변경ID':uuid.uuid4().hex,'발견일시':now(),**c,'상태':'대기'}
-                        rows.append([rec.get(key,'') for key in ch])
+                        rows.append([rec.get(column,'') for column in ch])
                     if rows:ws('HIRA_Change').append_rows(rows,value_input_option='RAW')
                     refresh();st.session_state.pop('hira_preview',None)
                     st.success(f'승인 대기 {len(rows)}건 저장');st.rerun()
