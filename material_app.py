@@ -16,7 +16,7 @@ from gspread.exceptions import WorksheetNotFound
 from google.oauth2.service_account import Credentials
 from google.auth.transport.requests import AuthorizedSession
 from PIL import Image
-from hira_sync_core import resolve_record as hira_resolve_record, price_change as hira_price_change, iso_date as hira_iso_date
+from hira_sync_core import resolve_record as hira_resolve_record, price_change as hira_price_change, iso_date as hira_iso_date, fetch_code as hira_fetch_code
 
 BASE_DIR = Path(__file__).resolve().parent
 LOGO_FILE = BASE_DIR / "Hismedi_logo.png"
@@ -505,26 +505,27 @@ def render_master_catalog():
     defaults=target or {}
     st.markdown('**심평원 공식정보 검색 (품명 우선)**')
     search_mode=st.radio('검색 기준',['품명','수입(판매)업소','심평원 코드'],horizontal=True,key='master_hira_search_mode')
-    cx,cy=st.columns([4,1],vertical_alignment='bottom')
+    cx,cp,cy=st.columns([4,1,1],vertical_alignment='bottom')
     suggested=target.get('Hira_코드','') if target and search_mode=='심평원 코드' else ''
     search_word=cx.text_input('검색어',value=suggested,key='master_hira_search_word',placeholder='예: 카테터 / 드레싱 / 제품명')
+    page=int(cp.number_input('페이지',min_value=1,max_value=100,value=1,step=1,key='master_hira_page'))
     pressed_lookup=cy.button('공식 API 검색',use_container_width=True)
     if pressed_lookup:
         try:
-            recs,total,truncated=official_search(search_word,search_mode)
+            recs,total,has_next=official_search(search_word,search_mode,page)
             st.session_state['hira_register_results']=recs
-            st.session_state['hira_register_query']=(search_mode,search_word.strip())
-            st.session_state['hira_register_meta']=(total,truncated)
+            st.session_state['hira_register_query']=(search_mode,search_word.strip(),page)
+            st.session_state['hira_register_meta']=(total,has_next)
             st.session_state.pop('hira_register_selected',None)
         except Exception as exc:
             st.session_state.pop('hira_register_results',None)
-            st.error(f'조회 실패: {str(exc)[:180]}')
+            st.error(f'조회 실패: {str(exc)[:220]}')
     recs=st.session_state.get('hira_register_results',[])
     chosen=None
-    if st.session_state.get('hira_register_query')==(search_mode,search_word.strip()):
-        total,truncated=st.session_state.get('hira_register_meta',(None,False))
-        st.caption(f'공식 API 검색 결과 {len(recs):,}건'+(f' / 전체 {total:,}건' if total is not None else ''))
-        if truncated:st.warning('조회 결과가 500건을 초과합니다. 제품명이나 업체명을 더 구체적으로 입력해 주세요.')
+    if st.session_state.get('hira_register_query')==(search_mode,search_word.strip(),page):
+        total,has_next=st.session_state.get('hira_register_meta',(None,False))
+        st.caption(f'공식 API 검색 결과 {len(recs):,}건 · {page}페이지'+(f' / 전체 {total:,}건' if total is not None else ''))
+        if has_next:st.info('더 많은 결과가 있습니다. 페이지 번호를 바꾸고 검색 버튼을 눌러주세요.')
         if recs:
             # Row selection uses index rather than code, preserving same-code/different-spec records.
             displayed=hira_result_frame(recs)
@@ -536,11 +537,11 @@ def render_master_catalog():
                 st.dataframe(pd.DataFrame([hira_official_fields(chosen)]),hide_index=True,use_container_width=True)
                 if st.button('선택한 공식정보를 신규 품목 입력칸에 적용'):
                     st.session_state['hira_register_selected']=hira_official_fields(chosen)
-                    st.session_state['hira_register_selected_query']=(search_mode,search_word.strip())
+                    st.session_state['hira_register_selected_query']=(search_mode,search_word.strip(),page)
                     st.rerun()
         else:st.info('공식 API 검색 결과가 없습니다. 검색어를 변경해 주세요.')
     selected_hira=(st.session_state.get('hira_register_selected',{})
-        if not target and st.session_state.get('hira_register_selected_query')==(search_mode,search_word.strip()) else {})
+        if not target and st.session_state.get('hira_register_selected_query')==(search_mode,search_word.strip(),page) else {})
     categories=sorted({r.get('대분류','') for r in items if r.get('대분류')})
     with st.form('hospital_master_edit'):
         if target:st.info(f"병원품목ID {target['병원품목ID']} (변경 불가)")
@@ -795,44 +796,50 @@ def hira_normalized_date(value):
     value=safe_str(value)
     return f'{value[:4]}-{value[4:6]}-{value[6:]}' if re.fullmatch(r'\d{8}',value) else value
 
-@st.cache_data(ttl=600,show_spinner=False)
-def official_search(query: str, search_by: str = '품명'):
-    """Search public HIRA REST API. Never silently interpret partial pages as complete."""
+@st.cache_data(ttl=600, show_spinner=False)
+def official_search(query: str, search_by: str = '품명', page: int = 1):
+    """Search one official API page per click; never download the whole catalog."""
     query=safe_str(query).strip()
-    if len(query)<2:raise ValueError('검색어는 최소 2글자 이상 입력해 주세요.')
+    if len(query)<2: raise ValueError('검색어는 최소 2글자 이상 입력해 주세요.')
     params_by={'품명':'itmNm','심평원 코드':'mcatCd','수입(판매)업소':'impEntpNm'}
-    if search_by not in params_by:raise ValueError('지원하지 않는 검색 조건입니다.')
+    if search_by not in params_by: raise ValueError('지원하지 않는 검색 조건입니다.')
     if search_by=='심평원 코드' and not re.fullmatch(r'[A-Za-z0-9-]{4,30}',query):
         raise ValueError('심평원 코드 형식을 확인해 주세요.')
+    if not 1<=int(page)<=100: raise ValueError('검색 페이지는 1~100 사이로 입력하세요.')
     key=safe_str(st.secrets['hira_api']['service_key'])
-    if not key:raise ValueError('Secrets의 [hira_api].service_key가 없습니다.')
-    result=[];total=None;max_pages=5;per_page=100
-    for page in range(1,max_pages+1):
+    if not key: raise ValueError('Streamlit Secrets의 심평원 API 키를 확인하세요.')
+    try:
         response=requests.get(HIRA_API_URL,params={'ServiceKey':unquote(key),params_by[search_by]:query,
-            'pageNo':page,'numOfRows':per_page},timeout=(10,30))
+            'pageNo':int(page),'numOfRows':30},timeout=(8,20))
         response.raise_for_status()
         root=ET.fromstring(response.content)
-        error=safe_str(root.findtext('.//resultCode'))
-        if error and error not in ('00','0','NORMAL_SERVICE','INFO-000'):
-            raise RuntimeError(f'심평원 공식 API 오류: {error}')
-        found=[{node.tag.split('}')[-1]:safe_str(node.text) for node in item}
-               for item in root.findall('.//item')]
-        result.extend(found)
-        count=root.findtext('.//totalCount')
-        if count and count.isdigit():total=int(count)
-        if not found or len(found)<per_page or (total is not None and page*per_page>=total):break
+    except requests.RequestException as exc:
+        raise RuntimeError('심평원 API 통신 오류입니다. 잠시 후 다시 검색해 주세요.') from exc
+    except ET.ParseError as exc:
+        raise RuntimeError('심평원 API에서 XML이 아닌 응답이 왔습니다. 인증키 및 API 상태를 확인하세요.') from exc
+    error=safe_str(root.findtext('.//resultCode'))
+    if error and error not in ('00','0','NORMAL_SERVICE','INFO-000'):
+        msg=safe_str(root.findtext('.//resultMsg'))[:90]
+        raise RuntimeError(f'심평원 공식 API 오류 {error}'+(f' ({msg})' if msg else '')+
+                           '. 인증키·검색조건·서비스 상태를 확인해 주세요.')
+    found=[{node.tag.split('}')[-1]:safe_str(node.text) for node in item}
+           for item in root.findall('.//item')]
+    count=root.findtext('.//totalCount')
+    total=int(count) if count and count.isdigit() else None
     if search_by=='심평원 코드':
-        result=[r for r in result if safe_str(r.get('mcatCd')).upper()==query.upper()]
-    dedup={}
-    for r in result:
-        k=(r.get('mcatCd'),r.get('itmNm'),r.get('nomNm'),r.get('mnfEntpNm'),r.get('impEntpNm'),r.get('adtStaDd'),r.get('mxUnprc'))
-        dedup[k]=r
-    return list(dedup.values()),total,(total is not None and total>max_pages*per_page)
+        found=[r for r in found if safe_str(r.get('mcatCd')).upper()==query.upper()]
+    # The source may repeat the same record in a single response.
+    unique={}
+    for record in found:
+        k=tuple(record.get(c,'') for c in ('mcatCd','itmNm','nomNm','mnfEntpNm','impEntpNm','adtStaDd','adtEndDd','mxUnprc'))
+        unique[k]=record
+    return list(unique.values()),total, bool(total is not None and page*30<total)
 
 
 def official_lookup(code: str):
-    rows,_,_=official_search(code,'심평원 코드')
-    return rows
+    """Full-code history for safe price comparison, independent of paged name search."""
+    key=safe_str(st.secrets['hira_api']['service_key'])
+    return hira_fetch_code(code,key)
 
 
 def hira_result_frame(records):
