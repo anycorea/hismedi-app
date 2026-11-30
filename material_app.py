@@ -830,6 +830,48 @@ def load_requests():
 def current_stock(row):
     return posint(row.get('현재고','0') or '0',True)
 
+
+
+def full_catalog_picker(items, key_prefix, *, caption="품목을 선택하세요.", only_active=True):
+    """Unified full-catalog picker for orders, history and inventory.
+
+    Read-only selection; all matching records are visible, even when search is empty.
+    Keep the stable H identifier to distinguish shared HIRA codes and different sizes.
+    """
+    q=st.text_input('품목 검색', placeholder='품명 · 규격 · 업체명 · OCS/심평원 코드', key=key_prefix+'_search')
+    a,b,c=st.columns([1.2,1.3,.9],gap='medium')
+    major_options=sorted({r.get('대분류','') for r in items if r.get('대분류')})
+    major=a.selectbox('대분류',['전체']+major_options,key=key_prefix+'_major')
+    middle_options=sorted({r.get('중분류','') for r in items if r.get('중분류') and (major=='전체' or r.get('대분류')==major)})
+    middle=b.selectbox('중분류',['전체']+middle_options,key=key_prefix+'_middle')
+    active_only=c.checkbox('사용품목만',value=only_active,key=key_prefix+'_active')
+    found=search_items(items,q,only_active=active_only,limit=1000000)
+    if major!='전체':found=[r for r in found if r.get('대분류')==major]
+    if middle!='전체':found=[r for r in found if r.get('중분류')==middle]
+    st.caption(f'전체 {len(items):,}건 / 표시 {len(found):,}건 · 목록에서 한 행을 선택하세요.')
+    if not found:
+        st.info('검색된 품목이 없습니다.');return None
+    columns=['병원품목ID','관리품명','관리규격','관리단위','대분류','중분류']
+    df=pd.DataFrame([{k:r.get(k,'') for k in columns} for r in found])
+    df=df.rename(columns={'병원품목ID':'품목ID','관리품명':'품명','관리규격':'규격','관리단위':'단위'})
+    # A changing filter must not reuse an unrelated selected row by position.
+    fingerprint=hashlib.sha256(('|'.join(r.get('병원품목ID','') for r in found)+q+major+middle+str(active_only)).encode()).hexdigest()[:12]
+    event=st.dataframe(df,hide_index=True,use_container_width=True,height=440,row_height=34,
+        on_select='rerun',selection_mode='single-row',key=key_prefix+'_grid_'+fingerprint,
+        column_config={'품목ID':st.column_config.TextColumn('품목ID',width='small'),
+            '품명':st.column_config.TextColumn('품명',width='large'),
+            '규격':st.column_config.TextColumn('규격',width='medium'),
+            '단위':st.column_config.TextColumn('단위',width='small')})
+    rows=event.selection.rows
+    if not rows:
+        st.caption(caption)
+        return None
+    ix=rows[0]
+    if ix<0 or ix>=len(found):return None
+    selected=found[ix]
+    st.caption('선택: '+item_label(selected))
+    return selected
+
 def render_inventory(user):
     st.subheader('부서별 재고관리·초기재고 실사')
     dept_map=department_options(user)
@@ -846,10 +888,8 @@ def render_inventory(user):
         view.append({'병원품목ID':r['병원품목ID'],'품명':item.get('관리품명',''),'규격':item.get('관리규격',''),'현재고':r.get('현재고'),'단위':r.get('재고단위'),'실사일':r.get('실사일')})
     st.caption(f'{dept} 재고등록 {len(mine)}건')
     if view:st.dataframe(pd.DataFrame(view),hide_index=True,use_container_width=True,height=270)
-    q=st.text_input('재고조사 품목검색',key='stock_query')
-    if not q.strip():return
-    matches=search_items(items,q,limit=100)
-    selected=selection_table(matches,'stock_select_'+hashlib.md5(q.encode()).hexdigest()[:10])
+    st.markdown('#### 재고조사 품목 선택')
+    selected=full_catalog_picker(items,'inventory_catalog',caption='전체 품목에서 재고조사할 행을 클릭하세요.')
     if not selected:return
     iid=selected['병원품목ID']; old=next((r for r in mine if r['병원품목ID']==iid),None)
     if old:
@@ -911,25 +951,23 @@ def render_request_new(user):
     if not deps:st.warning('신청 가능한 부서가 없습니다.');return
     dept=st.selectbox('신청 부서',list(deps));code=deps[dept]
     _,items=catalog()
-    query=st.text_input('품목 검색',placeholder='품명 · OCS · 심평원 · 업체명 · 규격')
-    if query.strip():
-        selected=selection_table(search_items(items,query,limit=200),'req_sel_'+hashlib.md5(query.encode()).hexdigest()[:10])
-        if selected:
-            qty=st.number_input('신청수량',min_value=1,step=1,value=1)
-            try:
-                unit,base_unit,pack_factor=pack_details(selected,strict=True)
-            except ValueError as exc:
-                st.warning(str(exc)+' MASTER에게 포장환산 설정을 요청하세요.')
-                return
-            st.caption(f'신청단위: {unit} · 자동환산: 1 {unit} = {pack_factor:,} {base_unit} · 신청 {qty:,} {unit} = {int(qty)*pack_factor:,} {base_unit}')
-            if st.button('신청 목록에 추가'):
-                item={'병원품목ID':selected['병원품목ID'],'관리품명':selected.get('관리품명',''),
-                      '관리규격':selected.get('관리규격',''),'신청수량':int(qty),'신청단위':unit,'환산수량':pack_factor,'재고기준단위':base_unit}
-                bag=st.session_state.setdefault('cart',[])
-                same=next((r for r in bag if r['병원품목ID']==item['병원품목ID'] and r['신청단위']==unit),None)
-                if same:same['신청수량']+=int(qty)
-                else:bag.append(item)
-                st.rerun()
+    selected=full_catalog_picker(items,'request_catalog',caption='전체 품목 중 신청할 품목을 선택하세요.')
+    if selected:
+        qty=st.number_input('신청수량',min_value=1,step=1,value=1)
+        try:
+            unit,base_unit,pack_factor=pack_details(selected,strict=True)
+        except ValueError as exc:
+            st.warning(str(exc)+' MASTER에게 포장환산 설정을 요청하세요.')
+            return
+        st.caption(f'신청단위: {unit} · 자동환산: 1 {unit} = {pack_factor:,} {base_unit} · 신청 {qty:,} {unit} = {int(qty)*pack_factor:,} {base_unit}')
+        if st.button('신청 목록에 추가'):
+            item={'병원품목ID':selected['병원품목ID'],'관리품명':selected.get('관리품명',''),
+                  '관리규격':selected.get('관리규격',''),'신청수량':int(qty),'신청단위':unit,'환산수량':pack_factor,'재고기준단위':base_unit}
+            bag=st.session_state.setdefault('cart',[])
+            same=next((r for r in bag if r['병원품목ID']==item['병원품목ID'] and r['신청단위']==unit),None)
+            if same:same['신청수량']+=int(qty)
+            else:bag.append(item)
+            st.rerun()
     bag=st.session_state.get('cart',[])
     if bag:
         st.markdown('#### 신청목록')
@@ -972,6 +1010,10 @@ def render_requests(user):
     depts=set(department_options(user).values())
     is_master=user['권한'].upper()=='MASTER' and not st.session_state.get('preview_user')
     visible=[r for r in rows if is_master or r['부서코드'] in depts]
+    with st.expander('전체 품목표에서 품목 선택 · 해당 품목 신청내역 보기',expanded=False):
+        chosen_item=full_catalog_picker(items,'request_history_catalog',caption='품목을 선택하면 해당 품목 신청내역을 필터링합니다.')
+    if chosen_item:
+        visible=[r for r in visible if r.get('병원품목ID')==chosen_item.get('병원품목ID')]
     visible.sort(key=lambda r:r.get('신청일',''),reverse=True)
     if is_master:
         statuses=['전체','신청','승인(구매완료)','수령완료','반려','출고(구버전)']
@@ -1361,10 +1403,9 @@ def render_workspace_header(user):
 
 def render_workspace(user):
     render_workspace_header(user)
-    sections=['품목 조회·신청','신청·처리','재고']
-    chosen=st.radio('물품관리 업무',sections,horizontal=True,key='workspace_section',label_visibility='collapsed')
-    st.divider()
-    if chosen=='품목 조회·신청':
+    sections=['품목 조회','품목신청 · 처리','재고 관리']
+    chosen=section_tab_buttons('workspace_unified',sections)
+    if chosen=='품목 조회':
         render_catalog(user,embedded=True)
         st.markdown('')
         with st.expander('물품 신청하기 (선택한 품목 신청)',expanded=False):
@@ -1372,7 +1413,7 @@ def render_workspace(user):
         if user.get('권한','').upper()=='MASTER' and not st.session_state.get('preview_user'):
             with st.expander('MASTER 품목 등록·수정 · 사용중지',expanded=False):
                 render_master_catalog()
-    elif chosen=='신청·처리':
+    elif chosen=='품목신청 · 처리':
         new,manage=st.tabs(['물품 신청','신청·승인·수령 현황'])
         with new:render_request_new(user)
         with manage:render_requests(user)
