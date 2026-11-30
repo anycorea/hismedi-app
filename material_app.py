@@ -496,31 +496,44 @@ def render_master_catalog():
     choice=st.selectbox('대상 품목',options,format_func=lambda x:next((item_label(r) for r in candidates if r['병원품목ID']==x),x))
     target=next((r for r in candidates if r['병원품목ID']==choice),None)
     defaults=target or {}
-    st.markdown('**심평원 공식코드 바로 조회**')
-    a,b=st.columns([3,1],vertical_alignment='bottom')
-    code_query=a.text_input('치료재료코드',value=target.get('Hira_코드','') if target else '',key='master_hira_lookup',placeholder='코드 입력 후 조회')
-    pressed_lookup=b.button('공식 API 조회',use_container_width=True)
+    st.markdown('**심평원 공식정보 검색 (품명 우선)**')
+    search_mode=st.radio('검색 기준',['품명','수입(판매)업소','심평원 코드'],horizontal=True,key='master_hira_search_mode')
+    cx,cy=st.columns([4,1],vertical_alignment='bottom')
+    suggested=target.get('Hira_코드','') if target and search_mode=='심평원 코드' else ''
+    search_word=cx.text_input('검색어',value=suggested,key='master_hira_search_word',placeholder='예: 카테터 / 드레싱 / 제품명')
+    pressed_lookup=cy.button('공식 API 검색',use_container_width=True)
     if pressed_lookup:
         try:
-            st.session_state['hira_register_results']=official_lookup(code_query)
-            st.session_state['hira_register_code']=safe_str(code_query).upper()
+            recs,total,truncated=official_search(search_word,search_mode)
+            st.session_state['hira_register_results']=recs
+            st.session_state['hira_register_query']=(search_mode,search_word.strip())
+            st.session_state['hira_register_meta']=(total,truncated)
+            st.session_state.pop('hira_register_selected',None)
         except Exception as exc:
             st.session_state.pop('hira_register_results',None)
-            st.error(f'공식정보 조회 실패: {type(exc).__name__}. 코드·인증키를 확인하세요.')
+            st.error(f'조회 실패: {str(exc)[:180]}')
     recs=st.session_state.get('hira_register_results',[])
     chosen=None
-    if recs and safe_str(st.session_state.get('hira_register_code'))==safe_str(code_query).upper():
-        if len(recs)>1:
-            opts=list(range(len(recs)))
-            ix=st.selectbox('동일 코드의 제품·규격을 확인하고 선택',opts,
-                format_func=lambda i:f"{recs[i].get('itmNm','')} / {recs[i].get('nomNm','')} / {recs[i].get('mnfEntpNm','')}")
-            chosen=recs[ix]
-        else:chosen=recs[0]
-        st.dataframe(pd.DataFrame([hira_official_fields(chosen)]),hide_index=True,use_container_width=True)
-        if st.button('조회 결과를 신규 품목 입력칸에 적용'):
-            st.session_state['hira_register_selected']=hira_official_fields(chosen)
-            st.rerun()
-    selected_hira=st.session_state.get('hira_register_selected',{}) if not target else {}
+    if st.session_state.get('hira_register_query')==(search_mode,search_word.strip()):
+        total,truncated=st.session_state.get('hira_register_meta',(None,False))
+        st.caption(f'공식 API 검색 결과 {len(recs):,}건'+(f' / 전체 {total:,}건' if total is not None else ''))
+        if truncated:st.warning('조회 결과가 500건을 초과합니다. 제품명이나 업체명을 더 구체적으로 입력해 주세요.')
+        if recs:
+            # Row selection uses index rather than code, preserving same-code/different-spec records.
+            displayed=hira_result_frame(recs)
+            event=st.dataframe(displayed,hide_index=True,use_container_width=True,height=300,
+                on_select='rerun',selection_mode='single-row',key='hira_reg_results_'+hashlib.md5((search_mode+search_word).encode()).hexdigest()[:12])
+            selected=event.selection.rows
+            if selected:
+                chosen=recs[selected[0]]
+                st.dataframe(pd.DataFrame([hira_official_fields(chosen)]),hide_index=True,use_container_width=True)
+                if st.button('선택한 공식정보를 신규 품목 입력칸에 적용'):
+                    st.session_state['hira_register_selected']=hira_official_fields(chosen)
+                    st.session_state['hira_register_selected_query']=(search_mode,search_word.strip())
+                    st.rerun()
+        else:st.info('공식 API 검색 결과가 없습니다. 검색어를 변경해 주세요.')
+    selected_hira=(st.session_state.get('hira_register_selected',{})
+        if not target and st.session_state.get('hira_register_selected_query')==(search_mode,search_word.strip()) else {})
     categories=sorted({r.get('대분류','') for r in items if r.get('대분류')})
     with st.form('hospital_master_edit'):
         if target:st.info(f"병원품목ID {target['병원품목ID']} (변경 불가)")
@@ -773,29 +786,50 @@ def hira_normalized_date(value):
     return f'{value[:4]}-{value[4:6]}-{value[6:]}' if re.fullmatch(r'\d{8}',value) else value
 
 @st.cache_data(ttl=600,show_spinner=False)
-def official_lookup(code: str):
-    code=safe_str(code).upper()
-    if not re.fullmatch(r'[A-Z0-9-]{4,30}',code):raise ValueError('심평원 코드 형식을 확인해 주세요.')
+def official_search(query: str, search_by: str = '품명'):
+    """Search public HIRA REST API. Never silently interpret partial pages as complete."""
+    query=safe_str(query).strip()
+    if len(query)<2:raise ValueError('검색어는 최소 2글자 이상 입력해 주세요.')
+    params_by={'품명':'itmNm','심평원 코드':'mcatCd','수입(판매)업소':'impEntpNm'}
+    if search_by not in params_by:raise ValueError('지원하지 않는 검색 조건입니다.')
+    if search_by=='심평원 코드' and not re.fullmatch(r'[A-Za-z0-9-]{4,30}',query):
+        raise ValueError('심평원 코드 형식을 확인해 주세요.')
     key=safe_str(st.secrets['hira_api']['service_key'])
     if not key:raise ValueError('Secrets의 [hira_api].service_key가 없습니다.')
-    output=[];total=None
-    for page in range(1,6):
-        response=requests.get(HIRA_API_URL,params={'ServiceKey':unquote(key),'mcatCd':code,
-            'pageNo':page,'numOfRows':100},timeout=(10,30))
+    result=[];total=None;max_pages=5;per_page=100
+    for page in range(1,max_pages+1):
+        response=requests.get(HIRA_API_URL,params={'ServiceKey':unquote(key),params_by[search_by]:query,
+            'pageNo':page,'numOfRows':per_page},timeout=(10,30))
         response.raise_for_status()
         root=ET.fromstring(response.content)
         error=safe_str(root.findtext('.//resultCode'))
         if error and error not in ('00','0','NORMAL_SERVICE','INFO-000'):
             raise RuntimeError(f'심평원 공식 API 오류: {error}')
-        found=[{node.tag.split('}')[-1]:safe_str(node.text) for node in item} for item in root.findall('.//item')]
-        output.extend(row for row in found if safe_str(row.get('mcatCd')).upper()==code)
+        found=[{node.tag.split('}')[-1]:safe_str(node.text) for node in item}
+               for item in root.findall('.//item')]
+        result.extend(found)
         count=root.findtext('.//totalCount')
         if count and count.isdigit():total=int(count)
-        if not found or (total is not None and page*100>=total):break
-    if total is not None and total>len(output) and total>500:
-        raise ValueError('공식 API 응답이 500건을 초과합니다. 수동 확인이 필요합니다.')
-    # 공식 코드가 일치하는 결과라도 규격/제조사 등이 다르면 자동 선택하지 않습니다.
-    return output
+        if not found or len(found)<per_page or (total is not None and page*per_page>=total):break
+    if search_by=='심평원 코드':
+        result=[r for r in result if safe_str(r.get('mcatCd')).upper()==query.upper()]
+    dedup={}
+    for r in result:
+        k=(r.get('mcatCd'),r.get('itmNm'),r.get('nomNm'),r.get('mnfEntpNm'),r.get('impEntpNm'),r.get('adtStaDd'),r.get('mxUnprc'))
+        dedup[k]=r
+    return list(dedup.values()),total,(total is not None and total>max_pages*per_page)
+
+
+def official_lookup(code: str):
+    rows,_,_=official_search(code,'심평원 코드')
+    return rows
+
+
+def hira_result_frame(records):
+    fields={'mcatCd':'심평원 코드','itmNm':'공식 품명','nomNm':'규격','unit':'단위',
+        'mnfEntpNm':'제조회사','impEntpNm':'수입(판매)업소','mxUnprc':'상한금액',
+        'adtStaDd':'적용일자','adtEndDd':'종료일자','payTpNm':'급여구분'}
+    return pd.DataFrame([{name:r.get(key,'') for key,name in fields.items()} for r in records])
 
 def hira_official_fields(raw):
     return {key: (hira_normalized_date(hira_value(raw,names)) if '일자' in key else hira_value(raw,names))
@@ -822,31 +856,46 @@ def norm_price(value):
 
 def render_hira_changes():
     must_master()
-    st.subheader('심평원 공식 API 변경 검토')
-    st.caption('Google Drive 파일 불필요 · 보유품목의 공식 API 정보를 조회합니다. 변경 승인 전까지 기존 DB는 유지됩니다.')
+    st.subheader('심평원 변경 검토')
+    st.caption('병원 보유품목을 품명으로 찾거나 전체 점검합니다. 코드 입력은 필요 없습니다. 변경 승인 전까지 DB 원본은 그대로 유지됩니다.')
     _,items=catalog()
-    lookup_codes=sorted({safe_str(r.get('Hira_코드') or r.get('OCS_표준코드')).upper()
-        for r in items if safe_str(r.get('Hira_코드') or r.get('OCS_표준코드'))})
-    lookup_codes=[code for code in lookup_codes if re.fullmatch(r'[A-Z0-9-]{4,30}',code)]
-    st.caption(f'코드가 있는 보유 품목: {len(lookup_codes):,}개 고유코드 · 한 번에 최대 30코드 조회')
-    col1,col2=st.columns([2,1])
-    with col1:
-        one=st.text_input('특정 심평원 코드 조회 (비우면 여러 품목 검사)',key='hira_chg_one')
-    with col2:
-        offset=st.number_input('일괄조회 시작 위치',min_value=0,max_value=max(0,len(lookup_codes)-1),step=30,value=0)
-    if st.button('심평원 공식 API 조회·비교',type='primary'):
+    mode=st.radio('검토 범위',['병원 품목 검색·선택','전체 보유품목 순차점검'],horizontal=True,key='hira_change_mode')
+    related_items=[]
+    if mode=='병원 품목 검색·선택':
+        keyword=st.text_input('병원 품명·규격·업체명 검색',key='hira_change_name',placeholder='예: 손목 보호대 / 카테터')
+        matches=search_items(items,keyword,limit=250) if keyword.strip() else []
+        if keyword.strip():
+            st.caption(f'검색된 병원 품목 {len(matches)}건 (최대 250건)')
+            chosen_item=selection_table(matches,'hira_change_item_'+hashlib.md5(keyword.encode()).hexdigest()[:12]) if matches else None
+            if chosen_item:related_items=[chosen_item]
+    else:
+        lookup_codes=sorted({safe_str(r.get('Hira_코드') or r.get('OCS_표준코드')).upper()
+            for r in items if safe_str(r.get('Hira_코드') or r.get('OCS_표준코드'))})
+        lookup_codes=[code for code in lookup_codes if re.fullmatch(r'[A-Z0-9-]{4,30}',code)]
+        st.caption(f'병원 보유 품목 고유코드 {len(lookup_codes):,}개 · 1회 30코드씩 점검 (API 호출량 보호)')
+        offset=st.number_input('점검 시작 위치',min_value=0,max_value=max(0,len(lookup_codes)-1),step=30,value=0)
+    if st.button('심평원 공식정보 조회·비교',type='primary',disabled=mode=='병원 품목 검색·선택' and not related_items):
         try:
             must_master()
-            codes=[one.strip().upper()] if one.strip() else lookup_codes[int(offset):int(offset)+30]
+            if mode=='병원 품목 검색·선택':
+                chosen_item=related_items[0]
+                code=safe_str(chosen_item.get('Hira_코드') or chosen_item.get('OCS_표준코드')).upper()
+                codes=[code] if re.fullmatch(r'[A-Z0-9-]{4,30}',code) else []
+                if not codes:raise ValueError('선택된 병원 품목에 공식 조회 가능한 코드가 없습니다. 신규 품목 검색 메뉴에서 먼저 공식 코드를 연결해 주세요.')
+                selected_id=chosen_item['병원품목ID']
+            else:
+                codes=lookup_codes[int(offset):int(offset)+30]
+                selected_id=None
             change=[];conflicts=[];fail=[]
             with st.spinner('심평원 공식 API 확인 중...'):
                 for code in codes:
-                    try: found=official_lookup(code)
+                    try:found=official_lookup(code)
                     except Exception as e:
                         fail.append({'코드':code,'사유':str(e)[:140]});continue
-                    related=[r for r in items if safe_str(r.get('Hira_코드') or r.get('OCS_표준코드')).upper()==code]
+                    related=[r for r in items if safe_str(r.get('Hira_코드') or r.get('OCS_표준코드')).upper()==code
+                             and (selected_id is None or r['병원품목ID']==selected_id)]
                     if len(found)!=1:
-                        conflicts.append({'코드':code,'공식결과수':len(found),'대상품목':len(related),'검토':'미조회 또는 복수 공식기록'})
+                        conflicts.append({'코드':code,'공식결과수':len(found),'대상품목':len(related),'검토':'미조회 또는 여러 공식규격: 수동 확인 필요'})
                         continue
                     official=hira_official_fields(found[0])
                     h,_=catalog()
@@ -866,7 +915,7 @@ def render_hira_changes():
             st.session_state['hira_checked']=len(codes)
         except Exception as exc:
             LOGGER.exception('HIRA API scan failed')
-            st.error(f'심평원 API 점검 실패: {type(exc).__name__}. Secrets·API 서비스 상태를 확인하세요.')
+            st.error(f'심평원 조회 실패: {str(exc)[:200]}')
     if 'hira_preview' in st.session_state:
         changes,conflicts=st.session_state['hira_preview']
         st.write(f"이번 조회 {st.session_state.get('hira_checked',0)}코드 · 변경 후보 {len(changes)}건 · 공식기록 검토 {len(conflicts)}코드")
