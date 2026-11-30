@@ -16,6 +16,7 @@ from gspread.exceptions import WorksheetNotFound
 from google.oauth2.service_account import Credentials
 from google.auth.transport.requests import AuthorizedSession
 from PIL import Image
+from hira_sync_core import resolve_record as hira_resolve_record, price_change as hira_price_change, iso_date as hira_iso_date
 
 BASE_DIR = Path(__file__).resolve().parent
 LOGO_FILE = BASE_DIR / "Hismedi_logo.png"
@@ -70,6 +71,7 @@ def colref(index):
     return result
 
 def set_fields(sheet, record, changes, headers):
+    require_real_session_write()
     """Update only named cells; never overwrite unrelated columns."""
     for key in changes:
         if key not in headers: raise ValueError(f"{sheet}에 '{key}' 열이 없습니다.")
@@ -79,6 +81,7 @@ def set_fields(sheet, record, changes, headers):
     refresh()
 
 def append_fields(sheet, values, headers):
+    require_real_session_write()
     row=[safe_str(values.get(h,'')) for h in headers]
     ws(sheet).append_row(row, value_input_option='RAW')
     refresh()
@@ -93,6 +96,10 @@ def master_authorized():
     eid=st.session_state.get('employee_id','')
     _,rows=sheet_data('Emp')
     return any(r.get('사번')==eid and r.get('권한','').upper()=='MASTER' and active(r.get('사용여부')) for r in rows)
+
+def require_real_session_write():
+    if st.session_state.get('preview_user'):
+        raise PermissionError('USER 화면 미리보기에서는 실제 저장이 차단됩니다. 본인 계정으로 로그인하여 테스트해 주세요.')
 
 def must_master():
     if not master_authorized() or st.session_state.get('preview_user'):
@@ -627,6 +634,7 @@ def render_inventory(user):
     memo=st.text_input('실사·조정 사유',value='초기재고 조사' if not old else '')
     if st.button('재고 저장',type='primary'):
         try:
+            require_real_session_write()
             _,employees_now=sheet_data('Emp')
             e=next((r for r in employees_now if r['사번']==user['사번'] and active(r['사용여부'])),None)
             if not e or code not in department_options(e).values():raise PermissionError('부서 권한이 변경됐습니다.')
@@ -685,6 +693,7 @@ def render_request_new(user):
         confirm=st.checkbox('품목 및 신청단위를 확인했습니다.')
         if st.button('물품 신청 확정',type='primary',disabled=not confirm):
             try:
+                require_real_session_write()
                 hh,rr=sheet_data('Hospital_Request')
                 eh,empnow=sheet_data('Emp');fresh=next((r for r in empnow if r['사번']==user['사번'] and active(r['사용여부'])),None)
                 if not fresh or code not in department_options(fresh).values():raise PermissionError('신청 권한을 확인하세요.')
@@ -732,6 +741,7 @@ def render_requests(user):
         action='수령완료' if st.button('수령 완료',type='primary') else ''
     if action:
         try:
+            require_real_session_write()
             fresh_h,fresh=sheet_data('Hospital_Request')
             record=next((r for r in fresh if r['신청ID']==target['신청ID']),None)
             if not record or record['처리상태']!=target['처리상태']:raise ValueError('처리상태가 변경되었습니다. 새로고침하세요.')
@@ -859,6 +869,7 @@ def render_hira_changes():
     st.subheader('심평원 변경 검토')
     st.caption('병원 보유품목을 품명으로 찾거나 전체 점검합니다. 코드 입력은 필요 없습니다. 변경 승인 전까지 DB 원본은 그대로 유지됩니다.')
     _,items=catalog()
+    st.info('자동 점검 결과는 아래 승인 대기 목록에 저장됩니다. 자동 점검은 GitHub Actions 설정 후 작동합니다.')
     mode=st.radio('검토 범위',['병원 품목 검색·선택','전체 보유품목 순차점검'],horizontal=True,key='hira_change_mode')
     related_items=[]
     if mode=='병원 품목 검색·선택':
@@ -894,22 +905,20 @@ def render_hira_changes():
                         fail.append({'코드':code,'사유':str(e)[:140]});continue
                     related=[r for r in items if safe_str(r.get('Hira_코드') or r.get('OCS_표준코드')).upper()==code
                              and (selected_id is None or r['병원품목ID']==selected_id)]
-                    if len(found)!=1:
-                        conflicts.append({'코드':code,'공식결과수':len(found),'대상품목':len(related),'검토':'미조회 또는 여러 공식규격: 수동 확인 필요'})
-                        continue
-                    official=hira_official_fields(found[0])
                     h,_=catalog()
                     for item in related:
-                        for field,new in official.items():
-                            if field=='Hira_코드' or field not in h or not new:continue
-                            old=safe_str(item.get(field,''))
-                            if field=='Hira_상한금액':
-                                if norm_price(old)==norm_price(new):continue
-                            elif old==new:continue
-                            change.append({'병원품목ID':item['병원품목ID'],'Hira_코드':code,
-                                '변경항목':field,'기존값':old,'신규값':new,
-                                '적용일자':official.get('Hira_적용일자',''),'고시번호':'',
-                                '출처':'심평원 공식 OpenAPI'})
+                        matched,reason=hira_resolve_record(found,item,datetime.now(KST).date())
+                        if matched is None:
+                            conflicts.append({'코드':code,'공식결과수':len(found),'대상품목':item['병원품목ID'],'검토':reason})
+                            continue
+                        official=hira_official_fields(matched)
+                        # The routine change check focuses on confirmed price changes.
+                        # Other fields can be manually reviewed without generating mass false alarms.
+                        rate=hira_price_change(item,matched)
+                        if not rate or 'Hira_상한금액' not in h:
+                            continue
+                        change.append({'병원품목ID':item['병원품목ID'],'Hira_코드':code,
+                            **rate,'출처':'심평원 공식 OpenAPI'})
             st.session_state['hira_preview']=(change,conflicts)
             st.session_state['hira_failed']=fail
             st.session_state['hira_checked']=len(codes)
@@ -963,6 +972,7 @@ def render_hira_changes():
                 item=next((r for r in master if r['병원품목ID']==row['병원품목ID']),None)
                 if not item or row['변경항목'] not in mh:raise ValueError('변경 대상 또는 컬럼이 없습니다.')
                 if safe_str(item[row['변경항목']])!=row['기존값']:raise ValueError('기존 값이 바뀌었습니다. 다시 비교하세요.')
+                if row['변경항목'] not in ('Hira_상한금액',):raise ValueError('자동 승인 허용 항목이 아닙니다.')
                 set_fields('Hospital_Master',item,{row['변경항목']:row['신규값'],**({'수정일':now(),'수정자':st.session_state.employee_id} if all(x in mh for x in ('수정일','수정자')) else {})},mh)
             ch,new_rows=sheet_data('HIRA_Change')
             row=next(r for r in new_rows if r['변경ID']==mid)
@@ -1007,6 +1017,11 @@ def render_dashboard(user):
     b.metric('신청 대기',sum(r['처리상태']=='신청' for r in req))
     c.metric('수령 대기',sum(r['처리상태']=='출고' for r in req))
     d.metric('부서 재고',sum(r['부서코드'] in depts for r in stock))
+    if is_master:
+        _,changes=load('HIRA_Change')
+        pending=[r for r in changes if r.get('상태')=='대기']
+        if pending:
+            st.warning(f'심평원 상한금액 변경 승인 대기 {len(pending)}건이 있습니다. 왼쪽 「심평원 변경검토」에서 확인해 주세요.')
     st.divider();st.markdown('#### 최근 신청')
     records=[]
     by={r['병원품목ID']:r for r in items}
