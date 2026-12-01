@@ -108,7 +108,7 @@ def must_master():
 EMP_REQUIRED=['사번','소속부서','이름','관리부서','권한','사용여부','PIN해시','PIN솔트','변경필요','최종수정일']
 DEPT_REQUIRED=['부서코드','그룹명','부서명','사용여부']
 MASTER_REQUIRED=['병원품목ID','관리품명','관리규격','관리단위','사용여부']
-PACK_HEADERS=['재고기준단위','관리단위당수량']  # 예: BOX / EA / 20
+PACK_HEADERS=['관리단위당수량']  # 재고기준단위는 선택 컬럼 (BOX/PACK은 EA 자동 유추)
 
 STOCK_REQUIRED=['재고ID','부서코드','병원품목ID','기초재고','입고누계','출고누계','조정누계','현재고','재고단위','실사일','실사자','비고']
 REQUEST_REQUIRED=['신청ID','신청일','부서코드','신청자사번','병원품목ID','신청수량','신청단위','처리상태','승인자','승인일','출고수량','출고일','비고']
@@ -164,9 +164,9 @@ def pack_details(row, *, strict=False):
     silently interpreted as EA.
     """
     unit=safe_str(row.get('관리단위','')).upper().strip()
-    base=safe_str(row.get('재고기준단위','')).upper().strip() or unit
     raw=safe_str(row.get('관리단위당수량','')).strip()
     factor=posint(raw) if raw else 1
+    base=infer_inventory_unit(unit, row.get('재고기준단위',''), factor)
     if unit in ('BOX','PACK','SET','KIT','ROLL','BAG','CASE') and not raw and (strict or base!=unit):
         raise ValueError('포장단위 품목은 관리단위당수량(예: 1 BOX=20 EA)을 입력해야 합니다.')
     if factor>1 and (not base or base==unit):
@@ -218,7 +218,7 @@ def normalize(s):
 def search_items(rows, term, only_active=True, limit=300):
     tokens=[normalize(p) for p in term.split() if normalize(p)]
     fields=['병원품목ID','관리품명','관리규격','OCS_수가코드','OCS_표준코드','OCS_한글명','OCS_영문명',
-            '업체_제품명','업체_규격','구입처명1','구입처명2','Hira_코드','Hira_품명','Hira_규격','Hira_제조회사','대분류','중분류']
+            '업체_제품명','업체_규격','구입처명1','구입처명2','Hira_코드','Hira_품명','Hira_규격','Hira_제조회사','대분류','중분류','부서명']
     result=[]
     for r in rows:
         if only_active and not active(r.get('사용여부')):continue
@@ -640,6 +640,13 @@ def render_master_catalog():
             if old_middle and old_middle not in all_middles:all_middles.append(old_middle)
             middle=c2.selectbox('중분류',all_middles,index=all_middles.index(old_middle) if old_middle in all_middles else 0)
             enabled=c3.selectbox('사용여부',['Y','N'],index=0 if active(selected.get('사용여부')) else 1)
+            dep_assigned=None
+            if '부서명' in h:
+                _, dep_list=departments()
+                dep_names=[r['부서명'] for r in dep_list if active(r.get('사용여부'))]
+                prior=[x.strip() for x in selected.get('부서명','').split(',') if x.strip()]
+                dep_options=list(dict.fromkeys(dep_names + prior))
+                dep_assigned=st.multiselect('주요 사용부서 (비어 있어도 전체 품목검색 가능)',dep_options,default=prior)
             reason=st.text_input('수정 사유', placeholder='예: 업체 포장단위 확인')
             checked=st.checkbox('변경사항을 확인했습니다.')
             save=st.form_submit_button('수정내용 저장',type='primary')
@@ -655,9 +662,11 @@ def render_master_catalog():
                 current=next((r for r in rr if r.get('병원품목ID')==item_id),None)
                 if not current: raise ValueError('품목이 없어졌습니다. 다시 검색해 주세요.')
                 fields={'관리품명':name.strip(),'관리규격':spec.strip(),
-                        '관리단위':unit.strip().upper(),'재고기준단위':base.strip().upper(),
+                        '관리단위':unit.strip().upper(),
                         '관리단위당수량':str(factor),'대분류':major.strip(),
                         '중분류':middle.strip(),'사용여부':enabled}
+                if '재고기준단위' in hh: fields['재고기준단위']=base.strip().upper()
+                if '부서명' in hh and dep_assigned is not None:fields['부서명']=', '.join(dep_assigned)
                 require_columns(hh,list(fields),'Hospital_Master')
                 changed={k:v for k,v in fields.items() if v!=current.get(k,'')}
                 if not changed:
@@ -783,6 +792,11 @@ def render_master_catalog():
         major=a.selectbox('대분류', ['']+categories, index=(['']+categories).index(defaults.get('대분류','')) if defaults.get('대분류','') in categories else 0)
         middle=b.text_input('중분류',value=defaults.get('중분류',''))
         enabled=c.selectbox('사용여부',['Y','N'],index=1 if target and not active(target.get('사용여부')) else 0)
+        new_deps=[]
+        if '부서명' in h:
+            _, dep_list=departments()
+            dep_names=[r['부서명'] for r in dep_list if active(r.get('사용여부'))]
+            new_deps=st.multiselect('주요 사용부서 (선택)',dep_names, key='new_item_deps')
         a,b,c=st.columns(3)
         ocs=a.text_input('OCS 수가코드',value=defaults.get('OCS_수가코드',''))
         standard=b.text_input('OCS 표준코드',value=defaults.get('OCS_표준코드',''))
@@ -806,7 +820,9 @@ def render_master_catalog():
                 _,stock_rows=sheet_data('Hospital_Stock')
                 if any(r.get('병원품목ID')==target['병원품목ID'] for r in stock_rows):
                     raise ValueError('부서 재고가 등록된 품목의 관리단위는 바로 바꿀 수 없습니다. 재고단위·환산수량 확인이 필요합니다.')
-            fields={'관리품명':name,'관리규격':spec,'관리단위':unit,'재고기준단위':base.upper().strip(),'관리단위당수량':str(factor),'대분류':major,'중분류':middle,'사용여부':enabled,'OCS_수가코드':ocs,'OCS_표준코드':standard,'Hira_코드':hira,'업체_제품명':vendor}
+            fields={'관리품명':name,'관리규격':spec,'관리단위':unit,'관리단위당수량':str(factor),'대분류':major,'중분류':middle,'사용여부':enabled,'OCS_수가코드':ocs,'OCS_표준코드':standard,'Hira_코드':hira,'업체_제품명':vendor}
+            if '재고기준단위' in hh: fields['재고기준단위']=base.upper().strip()
+            if '부서명' in hh:fields['부서명']=', '.join(new_deps)
             if not target and selected_hira and safe_str(hira).upper()==selected_hira.get('Hira_코드','').upper():
                 fields.update({k:v for k,v in selected_hira.items() if k in hh and v})
             if '비고' in hh:fields['비고']=note
@@ -836,12 +852,40 @@ def load_inventory():
 def load_requests():
     h,rows=load('Hospital_Request');require_columns(h,REQUEST_REQUIRED,'Hospital_Request');return h,rows
 
-def current_stock(row):
-    return posint(row.get('현재고','0') or '0',True)
+def receipt_totals(request_rows):
+    """Confirmed receipts are counted once by unique request ID, never added again to Stock."""
+    totals=defaultdict(int); seen=set()
+    for r in request_rows:
+        if r.get('처리상태') != '수령완료': continue
+        rid=safe_str(r.get('신청ID'))
+        if not rid or rid in seen: raise ValueError('수령완료 신청ID 누락/중복: 재고 집계를 중단합니다.')
+        seen.add(rid)
+        qty=posint(r.get('출고수량') or r.get('신청수량'))
+        factor=posint(r.get('환산수량') or '1')
+        totals[(r.get('부서코드'),r.get('병원품목ID'))] += qty*factor
+    return totals
+
+
+def manual_stock(row):
+    if not row:return 0
+    try:return int(safe_str(row.get('현재고','0')).replace(',','') or '0')
+    except ValueError:raise ValueError('저장된 재고수량의 숫자 형식을 확인하세요.')
+
+
+def current_stock(row, receipts=0):
+    """Available quantity = manual adjustment baseline + received requests."""
+    return manual_stock(row)+int(receipts)
+
+
+def stock_totals(stock_rows, request_rows):
+    receipts=receipt_totals(request_rows)
+    totals={(r['부서코드'],r['병원품목ID']):manual_stock(r) for r in stock_rows}
+    for k,qty in receipts.items():totals[k]=totals.get(k,0)+qty
+    return totals
 
 
 
-def full_catalog_picker(items, key_prefix, *, caption="품목을 선택하세요.", only_active=True):
+def full_catalog_picker(items, key_prefix, *, caption="품목을 선택하세요.", only_active=True, department_name=''):
     """Unified full-catalog picker for orders, history and inventory.
 
     Read-only selection; all matching records are visible, even when search is empty.
@@ -857,14 +901,23 @@ def full_catalog_picker(items, key_prefix, *, caption="품목을 선택하세요
     found=search_items(items,q,only_active=active_only,limit=1000000)
     if major!='전체':found=[r for r in found if r.get('대분류')==major]
     if middle!='전체':found=[r for r in found if r.get('중분류')==middle]
-    st.caption(f'전체 {len(items):,}건 / 표시 {len(found):,}건 · 목록에서 한 행을 선택하세요.')
+    # Department history is a *priority*, not a permission boundary or a search exclusion.
+    _, dep_rows = departments()
+    dept_group = next((d.get('그룹명','') for d in dep_rows if d.get('부서명')==department_name),'') if department_name else ''
+    def dept_match(r):
+        tags={x.strip() for x in safe_str(r.get('부서명','')).split(',') if x.strip()}
+        return bool(department_name and (department_name in tags or dept_group in tags))
+    if department_name: found.sort(key=lambda r: not dept_match(r))
+    st.caption(f'전체 {len(items):,}건 / 표시 {len(found):,}건 · 목록에서 한 행을 선택하세요.'
+               + (' · ★ 해당 부서 사용이력 품목 우선' if department_name else ''))
     if not found:
         st.info('검색된 품목이 없습니다.');return None
     columns=['병원품목ID','관리품명','관리규격','관리단위','대분류','중분류']
-    df=pd.DataFrame([{k:r.get(k,'') for k in columns} for r in found])
+    df=pd.DataFrame([{**({'부서우선':'★' if dept_match(r) else ''} if department_name else {}),
+                      **{k:r.get(k,'') for k in columns}} for r in found])
     df=df.rename(columns={'병원품목ID':'품목ID','관리품명':'품명','관리규격':'규격','관리단위':'단위'})
     # A changing filter must not reuse an unrelated selected row by position.
-    fingerprint=hashlib.sha256(('|'.join(r.get('병원품목ID','') for r in found)+q+major+middle+str(active_only)).encode()).hexdigest()[:12]
+    fingerprint=hashlib.sha256(('|'.join(r.get('병원품목ID','') for r in found)+q+major+middle+str(active_only)+department_name).encode()).hexdigest()[:12]
     event=st.dataframe(df,hide_index=True,use_container_width=True,height=440,row_height=34,
         on_select='rerun',selection_mode='single-row',key=key_prefix+'_grid_'+fingerprint,
         column_config={'품목ID':st.column_config.TextColumn('품목ID',width='small'),
@@ -891,18 +944,27 @@ def render_inventory(user):
     _,items=catalog()
     lookup={r['병원품목ID']:r for r in items}
     mine=[r for r in stock if r['부서코드']==code]
+    _,request_rows=load_requests()
+    receipt_map=receipt_totals(request_rows)
+    balances=stock_totals(stock,request_rows)
     view=[]
-    for r in mine:
-        item=lookup.get(r['병원품목ID'],{})
-        view.append({'병원품목ID':r['병원품목ID'],'품명':item.get('관리품명',''),'규격':item.get('관리규격',''),'현재고':r.get('현재고'),'단위':r.get('재고단위'),'실사일':r.get('실사일')})
-    st.caption(f'{dept} 재고등록 {len(mine)}건')
+    for (dept_code,item_id),balance in sorted(balances.items()):
+        if dept_code!=code:continue
+        r=next((x for x in mine if x['병원품목ID']==item_id),None)
+        item=lookup.get(item_id,{})
+        try:unit=pack_details(item)[1]
+        except ValueError:unit=item.get('관리단위','')
+        view.append({'병원품목ID':item_id,'품명':item.get('관리품명',''),'규격':item.get('관리규격',''),
+                     '현재고':balance,'단위':(r.get('재고단위') if r else '') or unit,
+                     '실사일':r.get('실사일','') if r else ''})
+    st.caption(f'{dept} 재고 품목 {len(view)}건 · 수령확정 품목 자동 포함')
     if view:st.dataframe(pd.DataFrame(view),hide_index=True,use_container_width=True,height=270)
     st.markdown('#### 재고조사 품목 선택')
-    selected=full_catalog_picker(items,'inventory_catalog',caption='전체 품목에서 재고조사할 행을 클릭하세요.')
+    selected=full_catalog_picker(items,'inventory_catalog',caption='전체 품목에서 재고조사할 행을 클릭하세요.',department_name=dept)
     if not selected:return
     iid=selected['병원품목ID']; old=next((r for r in mine if r['병원품목ID']==iid),None)
     if old:
-        st.metric('기존 현재고',f"{old.get('현재고','0')} {old.get('재고단위') or selected.get('관리단위','')}")
+        st.metric('기존 현재고',f"{balances.get((code,iid),0):,} {old.get('재고단위') or pack_details(selected)[1]}")
         mode=st.radio('작업',['실사조정','사용 차감'],horizontal=True)
     else:
         st.info('처음 등록하는 품목입니다. 초기재고 수량을 입력하세요.')
@@ -929,24 +991,26 @@ def render_inventory(user):
             if not e or code not in department_options(e).values():raise PermissionError('부서 권한이 변경됐습니다.')
             hh,latest=sheet_data('Hospital_Stock')
             current=next((r for r in latest if r['부서코드']==code and r['병원품목ID']==iid),None)
-            before=current_stock(current) if current else 0
+            live_req=sheet_data('Hospital_Request')[1]
+            confirmed=receipt_totals(live_req).get((code,iid),0)
+            before=current_stock(current,confirmed)
             if current and safe_str(current.get('재고단위')).upper()!=base_unit:
                 raise ValueError('기존 재고단위가 새 기준단위와 다릅니다. 임의 환산하지 않고 저장을 중단합니다.')
             if current and mode=='초기재고':raise ValueError('이미 재고가 등록된 품목입니다.')
-            if not current and mode!='초기재고':raise ValueError('재고가 새로 등록되었습니다. 다시 조회하세요.')
+            if not current and mode!='초기재고':raise ValueError('초기재고 입력 후 이용하세요.')
             newqty=before-int(qty) if mode=='사용 차감' else int(qty)
             if newqty<0:raise ValueError('현재고보다 사용수량이 많습니다.')
             if not memo.strip():raise ValueError('사유를 입력하세요.')
             if current:
-                changed={'현재고':str(newqty),'실사일':now(),'실사자':e['사번'],'비고':memo}
+                changed={'현재고':str(newqty-confirmed),'실사일':now(),'실사자':e['사번'],'비고':memo}
                 delta=newqty-before
                 field='출고누계' if delta<0 else '조정누계'
                 if delta<0:changed[field]=str(posint(current.get(field,'0') or '0',True)+(-delta))
                 else:changed[field]=str(posint(current.get(field,'0') or '0',True)+delta)
                 set_fields('Hospital_Stock',current,changed,hh)
             else:
-                entry={'재고ID':uuid.uuid4().hex,'부서코드':code,'병원품목ID':iid,'기초재고':str(qty),
-                       '입고누계':'0','출고누계':'0','조정누계':'0','현재고':str(qty),
+                entry={'재고ID':uuid.uuid4().hex,'부서코드':code,'병원품목ID':iid,'기초재고':str(newqty-confirmed),
+                       '입고누계':'0','출고누계':'0','조정누계':'0','현재고':str(newqty-confirmed),
                        '재고단위':base_unit,'실사일':now(),'실사자':e['사번'],'비고':memo}
                 append_fields('Hospital_Stock',entry,hh)
             st.success(f'저장 완료: {newqty:,} {base_unit}');st.rerun()
@@ -960,7 +1024,7 @@ def render_request_new(user):
     if not deps:st.warning('신청 가능한 부서가 없습니다.');return
     dept=st.selectbox('신청 부서',list(deps));code=deps[dept]
     _,items=catalog()
-    selected=full_catalog_picker(items,'request_catalog',caption='전체 품목 중 신청할 품목을 선택하세요.')
+    selected=full_catalog_picker(items,'request_catalog',caption='전체 품목 중 신청할 품목을 선택하세요.',department_name=dept)
     if selected:
         qty=st.number_input('신청수량',min_value=1,step=1,value=1)
         try:
@@ -1053,7 +1117,7 @@ def render_requests(user):
         st.dataframe(df.drop(columns='선택'),hide_index=True,use_container_width=True,height=520)
         picks=[]
     if not picks:return
-    if is_master:
+    if is_master and all(r['처리상태']=='신청' for r in picks):
         approve=[r for r in picks if r['처리상태']=='신청']
         if len(approve)!=len(picks):
             st.warning('승인은 신청 상태의 품목만 선택하세요.');return
@@ -1079,8 +1143,56 @@ def render_requests(user):
                 refresh();st.success(f'{len(approve)}건 승인 완료');st.rerun()
             except (ValueError,PermissionError) as exc:
                 st.error(f'처리 중단: {exc} · 상태를 다시 확인하세요.')
+    elif all(r['처리상태'] in ('승인','출고') for r in picks):
+        if any(r['부서코드'] not in depts and not is_master for r in picks):
+            st.error('본인 담당 부서의 신청만 수령확인할 수 있습니다.');return
+        st.caption(f'{len(picks)}건 선택 · 수령완료 처리 시 재고 자동 증가 (중복 합산 없음)')
+        receipt_check=st.checkbox('선택 품목의 실제 수령·수량을 확인했습니다.', key='receipt_batch_confirm')
+        if st.button(f'{len(picks)}건 일괄 수령확인',type='primary',disabled=not receipt_check):
+            try:
+                require_real_session_write()
+                _,fresh_users=sheet_data('Emp')
+                principal=next((e for e in fresh_users if e['사번']==st.session_state.employee_id and active(e.get('사용여부'))),None)
+                if not principal:raise PermissionError('로그인 권한이 변경되었습니다.')
+                permitted=set(department_options(principal).values())
+                hh,live=sheet_data('Hospital_Request')
+                require_columns(hh,['처리상태','출고수량','환산수량','재고기준단위'],'Hospital_Request')
+                ids=[r['신청ID'] for r in picks]
+                if len(ids)!=len(set(ids)):raise ValueError('중복 신청ID가 선택되었습니다.')
+                by_request={r['신청ID']:r for r in live}
+                if len(by_request)!=len(live):raise ValueError('기존 신청ID 중복으로 처리를 중단했습니다.')
+                _,latest_items=sheet_data('Hospital_Master')
+                items_by_id={r['병원품목ID']:r for r in latest_items}
+                _,live_stock=sheet_data('Hospital_Stock')
+                stock_by_key={(r['부서코드'],r['병원품목ID']):r for r in live_stock}
+                ops=[];stamp=now()
+                for rid in ids:
+                    rec=by_request.get(rid)
+                    if not rec or rec['처리상태'] not in ('승인','출고'):
+                        raise ValueError('신청 상태가 변경됐습니다. 새로고침 후 재시도하세요.')
+                    if principal['권한'].upper()!='MASTER' and rec['부서코드'] not in permitted:
+                        raise PermissionError('수령 가능 부서가 아닙니다.')
+                    qty=posint(rec.get('출고수량') or rec.get('신청수량'))
+                    factor=posint(rec.get('환산수량') or '1')
+                    item=items_by_id.get(rec['병원품목ID'])
+                    if not item:raise ValueError('품목 마스터에 없는 신청이 있습니다.')
+                    base=pack_details(item)[1]
+                    recorded_base=safe_str(rec.get('재고기준단위')) or base
+                    if recorded_base.upper()!=base.upper():
+                        raise ValueError('신청 당시의 재고기준단위와 현재 기준이 다릅니다. MASTER 확인이 필요합니다.')
+                    stock_row=stock_by_key.get((rec['부서코드'],rec['병원품목ID']))
+                    if stock_row and safe_str(stock_row.get('재고단위')).upper()!=base.upper():
+                        raise ValueError('재고 시트의 단위가 다른 신청이 포함돼 있습니다.')
+                    if qty*factor>100000000:raise ValueError('환산수량이 지나치게 큽니다.')
+                    ops.append({'range':f'{colref(hh.index("처리상태")+1)}{rec["_row"]}', 'values':[['수령완료']]})
+                    if '수령일' in hh:ops.append({'range':f'{colref(hh.index("수령일")+1)}{rec["_row"]}', 'values':[[stamp]]})
+                    if '수령자' in hh:ops.append({'range':f'{colref(hh.index("수령자")+1)}{rec["_row"]}', 'values':[[principal['사번']]]})
+                # Google Sheets batch: requests change state once; inventory totals derive from that state.
+                ws('Hospital_Request').batch_update(ops,value_input_option='RAW')
+                refresh();st.success(f'{len(ids)}건 수령완료 · 재고 자동반영');st.rerun()
+            except (ValueError,PermissionError) as exc:st.error(f'수령 중단: {exc}')
     else:
-        st.warning('수령 일괄확정은 재고 중복반영 방지 검증 후 활성화됩니다. 현재는 조회만 가능합니다.')
+        st.warning('서로 다른 처리상태를 함께 선택했습니다. 신청 또는 수령확인 건만 묶어 주세요.')
 
 
 # 심평원 공식 REST OpenAPI: Google Drive 원본파일은 필요하지 않습니다.
@@ -1402,7 +1514,8 @@ def render_workspace_header(user):
     a.metric('전체 품목',f'{len(items):,}')
     b.metric('신청 대기',f"{sum(r.get('처리상태')=='신청' for r in req):,}")
     c.metric('수령 대기',f"{sum(r.get('처리상태') in ('승인','출고') for r in req):,}")
-    d.metric('재고 품목',f'{len(holdings):,}')
+    balances=stock_totals(holdings,req)
+    d.metric('재고 품목',f'{sum(v!=0 for v in balances.values()):,}')
     if is_master:
         _,changes=load('HIRA_Change')
         pending=sum(r.get('상태')=='대기' for r in changes)
@@ -1506,7 +1619,7 @@ def main():
             left,col,right=st.columns([.7,1,.7])
             with col:st.image(str(BUILDING_FILE),use_container_width=True)
         st.caption(f"{user['이름']} · {user['소속부서']} · {user['권한']}")
-        if is_preview:st.warning(f"USER 미리보기: {display_user['이름']} (실제 저장 주의)")
+        if is_preview:st.warning(f"USER 미리보기: {display_user['이름']} (저장 기능 차단됨)")
         if st.session_state.get('nav') not in menu:st.session_state.nav=menu[0]
         for i,label in enumerate(menu):
             key='hm_nav_selected_' if st.session_state.nav==label else 'hm_nav_normal_'
