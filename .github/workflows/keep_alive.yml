@@ -2,7 +2,7 @@ name: Wake Streamlit Apps
 
 on:
   schedule:
-    # 한국시간 매일 06:07 / 18:07
+    # 매일 한국시간 오전 06:07 / 오후 18:07 (UTC 전날 21:07 / 당일 09:07)
     - cron: '7 9,21 * * *'
   workflow_dispatch:
 
@@ -14,7 +14,7 @@ concurrency:
 jobs:
   wake:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 7
     steps:
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -24,7 +24,7 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check playwright==1.55.0
           python -m playwright install --with-deps chromium
-      - name: Wake apps and report results
+      - name: Wake Streamlit apps and summarize
         shell: bash
         run: |
           python - <<'PY'
@@ -35,7 +35,8 @@ jobs:
           from datetime import datetime
           from zoneinfo import ZoneInfo
           from playwright.async_api import async_playwright, Error
-
+          
+          # URL 목록은 중복 없이 1회씩 검사합니다.
           APPS = [
               ('인증', 'https://hismedi-app-nlyfdy5m68hfmnafchqbrr.streamlit.app/'),
               ('모바일진료예약', 'https://hismedi-app-2tjy6mrzdvuu2ohmb6cihq.streamlit.app/'),
@@ -47,123 +48,106 @@ jobs:
               ('모바일주차등록', 'https://hismedi-parking.streamlit.app/'),
               ('내과처방현황', 'https://hismedi-app-pnzu8rxkdsryeq2www5hu8.streamlit.app/'),
               ('진료실적보고', 'https://hismedi-app-report.streamlit.app/'),
+              ('진료현황', 'https://hismedi-app-dailyreport.streamlit.app/'),
               ('백신통계', 'https://hismedi-app-stat-vac.streamlit.app/'),
               ('비급여안내', 'https://hismedi-app-unpaid.streamlit.app/'),
               ('예방접종예진표', 'https://hismedi-vaccination.streamlit.app/'),
               ('키오스크', 'https://hismedi-app-kiosk.streamlit.app/'),
               ('주간업무보고', 'https://hismedi-app-h6jc8egutxhnhafthftq89.streamlit.app/'),
           ]
-          WAKE = re.compile(r'Yes, get this app back up!|get this app back up|앱.*깨우', re.I)
-          PARALLEL = 6
-          MAX_ATTEMPTS = 2
-          ATTEMPT_LIMIT = 65
-          STABLE_SECONDS = 8
-
-          async def inspect(browser, sem, name, url):
-              async with sem:
-                  missing_count = 0
-                  for attempt in range(1, MAX_ATTEMPTS + 1):
-                      context = await browser.new_context(locale='en-US')
-                      page = await context.new_page()
-                      page.set_default_timeout(4000)
-                      clicked = False
-                      last_http = None
-                      seen_app = False
-                      seen_stream = False
-                      ws_connected = set()
-
-                      def on_ws(ws):
-                          if '/_stcore/stream' in ws.url:
-                              ws_connected.add(ws.url)
-                              ws.on('close', lambda _=None, addr=ws.url: ws_connected.discard(addr))
-                      page.on('websocket', on_ws)
-                      print(f'{name}: attempt {attempt}/{MAX_ATTEMPTS}', flush=True)
-                      try:
-                          try:
-                              response = await page.goto(url, wait_until='domcontentloaded', timeout=20000)
-                              last_http = response.status if response else None
-                              saw_404 = last_http == 404
-                              if saw_404:
-                                  missing_count += 1
-                                  print(f'{name}: HTTP 404 (attempt {attempt})', flush=True)
-                                  if missing_count >= MAX_ATTEMPTS:
-                                      return (name, 'SKIP_404')
-                                  continue
-                          except Error:
-                              print(f'{name}: initial navigation delayed', flush=True)
-
-                          deadline = time.monotonic() + ATTEMPT_LIMIT
-                          stable_since = None
-                          last_click = 0
-                          while time.monotonic() < deadline:
-                              for frame in page.frames:
-                                  try:
-                                      button = frame.get_by_role('button', name=WAKE).first
-                                      if await button.count() and await button.is_visible():
-                                          if time.monotonic() - last_click > 15:
-                                              await button.click(timeout=3000)
-                                              clicked = True
-                                              last_click = time.monotonic()
-                                              print(f'{name}: wake button clicked', flush=True)
-                                  except Error:
-                                      pass
-
-                              ready = False
-                              try:
-                                  app = page.locator('[data-testid="stAppViewContainer"]').first
-                                  err = page.locator('[data-testid="stException"]').first
-                                  seen_app = bool(await app.count() and await app.is_visible())
-                                  seen_stream = seen_stream or bool(ws_connected)
-                                  has_error = bool(await err.count() and await err.is_visible())
-                                  ready = seen_app and not has_error and bool(ws_connected)
-                              except Error:
-                                  pass
-
-                              if ready:
-                                  if stable_since is None:
-                                      stable_since = time.monotonic()
-                                  if time.monotonic() - stable_since >= STABLE_SECONDS:
-                                      outcome = 'WAKE+READY' if clicked else 'READY'
-                                      print(f'{name}: {outcome}', flush=True)
-                                      return (name, outcome)
-                              else:
-                                  stable_since = None
-                              await asyncio.sleep(2)
-                      except Exception as exc:
-                          print(f'{name}: browser issue ({type(exc).__name__})', flush=True)
-                      finally:
-                          print(f'{name}: attempt={attempt} http={last_http} wake_clicked={clicked} '
-                                f'app_visible={seen_app} socket_seen={seen_stream}', flush=True)
-                          await context.close()
-
-                      if attempt < MAX_ATTEMPTS:
-                          await asyncio.sleep(2)
-
-                  print(f'::warning::{name}: not confirmed awake', flush=True)
-                  return (name, 'NOT_READY')
-
-          async def main():
-              semaphore = asyncio.Semaphore(PARALLEL)
-              async with async_playwright() as p:
-                  browser = await p.chromium.launch(headless=True)
+          MAX_PARALLEL = 6
+          CHECK_SECONDS = 32
+          RETRIES = 2
+          WAKE_BUTTON = re.compile(r"get this app back up|앱.*깨우", re.I)
+          
+          async def try_once(browser, name, url, attempt):
+              context = await browser.new_context(locale="en-US")
+              page = await context.new_page()
+              page.set_default_timeout(3500)
+              http_code = None
+              clicked = False
+              started = time.monotonic()
+              try:
+                  print(f"{name}: {attempt}/{RETRIES} 접속", flush=True)
                   try:
-                      results = await asyncio.gather(*(
-                          inspect(browser, semaphore, name, url) for name, url in APPS
-                      ))
+                      response = await page.goto(url, wait_until="domcontentloaded", timeout=18000)
+                      http_code = response.status if response else None
+                  except Error as exc:
+                      print(f"{name}: 초기 접속 지연 ({type(exc).__name__})", flush=True)
+          
+                  deadline = started + CHECK_SECONDS
+                  while time.monotonic() < deadline:
+                      # Streamlit 절전 화면은 iframe에 표시되는 경우도 있습니다.
+                      for frame in page.frames:
+                          try:
+                              button = frame.get_by_role("button", name=WAKE_BUTTON).first
+                              if await button.count() and await button.is_visible():
+                                  await button.click(timeout=3500)
+                                  clicked = True
+                                  print(f"{name}: 깨우기 버튼 클릭", flush=True)
+                                  break
+                          except Error:
+                              continue
+                      if clicked:
+                          # 깨우기 요청은 성공했지만 앱 실행 완료와는 구별합니다.
+                          await page.wait_for_timeout(5000)
+                          return "REQUESTED", "wake button clicked"
+          
+                      # 내부 기능까지 검사하지 않습니다. Streamlit 기본 화면만 확인.
+                      try:
+                          for frame in page.frames:
+                              app = frame.locator('[data-testid="stAppViewContainer"]').first
+                              if await app.count() and await app.is_visible():
+                                  error = frame.locator('[data-testid="stException"]').first
+                                  if not (await error.count() and await error.is_visible()):
+                                      print(f"{name}: READY", flush=True)
+                                      return "READY", "Streamlit screen visible"
+                      except Error:
+                          pass
+                      await page.wait_for_timeout(1500)
+                  if http_code in (404, 410):
+                      return "UNCONFIRMED", f"HTTP {http_code} (check URL/deployment)"
+                  return "UNCONFIRMED", f"timeout; HTTP {http_code or 'unknown'}"
+              except Exception as exc:
+                  return "UNCONFIRMED", f"{type(exc).__name__}"
+              finally:
+                  await context.close()
+          
+          async def visit(browser, semaphore, name, url):
+              async with semaphore:
+                  detail = ""
+                  for attempt in range(1, RETRIES + 1):
+                      state, detail = await try_once(browser, name, url, attempt)
+                      if state in ("READY", "REQUESTED"):
+                          return name, state, detail
+                      if attempt < RETRIES:
+                          await asyncio.sleep(2)
+                  print(f"::warning::{name}: 깨우기 확인 불가 ({detail})", flush=True)
+                  return name, "UNCONFIRMED", detail
+          
+          async def main():
+              sem = asyncio.Semaphore(MAX_PARALLEL)
+              async with async_playwright() as playwright:
+                  browser = await playwright.chromium.launch(headless=True)
+                  try:
+                      results = await asyncio.gather(*(visit(browser, sem, n, u) for n, u in APPS))
                   finally:
                       await browser.close()
-              stamp = datetime.now(ZoneInfo('Asia/Seoul')).strftime('%Y-%m-%d %H:%M KST')
-              lines = [f'## Streamlit wake check — {stamp}', '', '| 앱 | 결과 |', '|---|---|']
-              lines += [f'| {name} | {status} |' for name, status in results]
-              lines += ['', 'READY = Streamlit app shell and active WebSocket observed for 8 seconds. '
-                        'This does not validate hospital functions or guarantee that the app remains awake.']
-              report = '\n'.join(lines) + '\n'
+          
+              timestamp = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M KST")
+              lines = [f"## Streamlit 자동 깨우기 — {timestamp}", "", "| 앱 | 결과 | 내용 |", "|---|---|---|"]
+              lines += [f"| {name} | {state} | {detail} |" for name, state, detail in results]
+              count = {state: sum(r[1] == state for r in results) for state in ("READY", "REQUESTED", "UNCONFIRMED")}
+              lines += ["", f"**READY {count['READY']} / REQUESTED {count['REQUESTED']} / UNCONFIRMED {count['UNCONFIRMED']}**", "", "READY=기본 화면 표시, REQUESTED=깨우기 버튼 클릭(시작 완료 미확인), UNCONFIRMED=접속/깨우기 확인 불가."]
+              report = "\n".join(lines) + "\n"
               print(report, flush=True)
-              path = os.getenv('GITHUB_STEP_SUMMARY')
-              if path:
-                  with open(path, 'a', encoding='utf-8') as fp:
+              if os.getenv("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fp:
                       fp.write(report)
-              return 1 if any(status == 'NOT_READY' for _, status in results) else 0
-
+          
+              # 일부 앱만 오류일 때는 경고로 기록: 다른 앱 깨우기 성공을 실패로 바꾸지 않음.
+              # 모든 앱이 확인 불가인 경우에만 작업 자체의 문제로 간주합니다.
+              return 1 if count["READY"] + count["REQUESTED"] == 0 else 0
+          
           raise SystemExit(asyncio.run(main()))
           PY
