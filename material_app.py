@@ -1294,6 +1294,22 @@ HIRA_FIELD_MAP={
 def norm_price(value):
     return re.sub(r'[\s,₩원]','',safe_str(value))
 
+def hira_no_ceiling_nonpay(item, official):
+    """Skip only explicitly non-covered items without a ceiling on both sides.
+
+    Unknown coverage or malformed prices are not treated as non-covered.
+    Keep coverage transitions visible for review.
+    """
+    def nonpay(value):
+        return re.sub(r'\s+', '', safe_str(value)) in ('비급여', '비급여대상')
+    def absent(value):
+        return safe_str(value) in ('', '-', '—', '–') or bool(re.fullmatch(r'0+(?:\.0+)?', safe_str(value).replace(',', '')))
+    return (nonpay(item.get('Hira_구분'))
+            and nonpay(official.get('payTpNm') or official.get('kind'))
+            and absent(item.get('Hira_상한금액'))
+            and absent(official.get('mxUnprc')))
+
+
 def render_hira_changes():
     must_master()
     st.subheader('심평원 상한가 변경관리')
@@ -1344,6 +1360,8 @@ def render_hira_changes():
                         official=hira_official_fields(matched)
                         # The routine change check focuses on confirmed price changes.
                         # Other fields can be manually reviewed without generating mass false alarms.
+                        if hira_no_ceiling_nonpay(item,matched):
+                            continue
                         rate=hira_price_change(item,matched)
                         if not rate or 'Hira_상한금액' not in h:
                             continue
@@ -1580,7 +1598,7 @@ def render_sidebar_hira():
             st.caption('점검 기록 없음');return
         r=logs[-1]; stamp=r.get('종료일시') or r.get('시작일시','')
         st.markdown('<div style="color:#c62828;font-weight:700;font-size:13px;text-align:center">'+escape(stamp.replace('T',' ')[:19])+'</div>',unsafe_allow_html=True)
-        a,b=st.columns(2);centered_metric(a,'신규 변경',r.get('신규승인대기') or '0');centered_metric(b,'확인 필요',r.get('확인필요') or '0')
+        a,b=st.columns(2);centered_metric(a,'상한가 변경',r.get('신규승인대기') or '0');centered_metric(b,'확인 필요',r.get('확인필요') or '0')
         a,b=st.columns(2);centered_metric(a,'점검 코드',f"{r.get('점검코드') or '0'}/{r.get('대상코드') or '0'}");centered_metric(b,'조회 오류',r.get('조회오류') or '0')
         try:
             stale=(datetime.now(KST)-datetime.fromisoformat(stamp)).total_seconds()>26*3600
