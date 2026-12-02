@@ -12,6 +12,20 @@ import streamlit as st
 BASE = Path(__file__).resolve().parent
 CSV = BASE / 'hira_catalog_index.csv'
 COLUMNS = ['mcatCd','itmNm','nomNm','unit','mnfEntpNm','impEntpNm','mxUnprc','adtStaDd','adtEndDd','source','kind']
+EXTRA = {'slfBrdnRtCzaApvYn':'A','slfBrdnRtCzbApvYn':'B','slfBrdnRtCzeApvYn':'E','slfBrdnRtCzfApvYn':'F','essSelPayDpApvYn':'중복인정'}
+RATE_LABELS = {'A':'50','B':'80','E':'90','F':'95'}
+GUIDE = '본인부담률 A: 50% / B: 80% / E: 90% / F: 95%\n\n중복인정여부: 급여와 선별급여(50%, 80%, 90%)의 중복인정 여부\n\nY = 해당됨 · N = 해당 안 됨 · — = 원본 미기재 또는 미제공'
+
+def header_key(value):
+    return re.sub(r'\s+', '', unicodedata.normalize('NFKC', str(value))).casefold()
+
+def field_aliases(field):
+    label = EXTRA[field]
+    if label in RATE_LABELS:
+        rate = RATE_LABELS[label]
+        return [field, f'본인부담률{label}인정여부', f'본인부담률{rate}/100', f'본인부담률{rate}%', label]
+    return [field, '중복인정여부', '중복인정']
+
 SEARCH = ['mcatCd','itmNm','nomNm','mnfEntpNm','impEntpNm','kind']
 KST = timezone(timedelta(hours=9))
 
@@ -23,7 +37,12 @@ def load_catalog(path, version):
     df = pd.read_csv(path, dtype=str, keep_default_na=False, encoding='utf-8-sig')
     if not set(COLUMNS).issubset(df.columns) or df.empty:
         raise ValueError('검색 인덱스 구조 오류')
-    df = df[COLUMNS].drop_duplicates().reset_index(drop=True)
+    # Preserve the original shared CSV schema and accept explicitly named future fields.
+    for field in EXTRA:
+        aliases = {header_key(a) for a in field_aliases(field)}
+        existing = next((a for a in df.columns if header_key(a) in aliases), None)
+        df[field] = df[existing] if existing else ''
+    df = df.drop_duplicates().reset_index(drop=True)
     text = df[SEARCH].agg(' '.join, axis=1).map(norm)
     return df, text
 
@@ -47,7 +66,9 @@ def reset():
     st.session_state['query'] = ''
     st.session_state['page'] = 0
     st.session_state.pop('official', None)
+    st.session_state['selection_epoch'] = st.session_state.get('selection_epoch',0)+1
 
+@st.cache_data(ttl=180, show_spinner=False)
 def official(code):
     sys.path.insert(0, str(BASE.parent))
     from hira_sync_core import fetch_code
@@ -67,6 +88,7 @@ FIELD_NAMES = {
     'slfBrdnRtCzaApvYn': '본인부담률 A 인정여부',
     'slfBrdnRtCzbApvYn': '본인부담률 B 인정여부',
     'slfBrdnRtCzeApvYn': '본인부담률 E 인정여부',
+    'slfBrdnRtCzfApvYn': '본인부담률 F 인정여부',
     'essSelPayDpApvYn': '중복인정여부',
     'totCnt': '전체건수', 'currentPage': '현재페이지',
     'recordCountPerPage': '페이지당건수',
@@ -173,7 +195,7 @@ def portal_records(code):
     return [r for r in records if r.get('mcatCd','').strip().upper()==code.upper()],complete
 
 DETAIL_FIELDS={**FIELD_NAMES, 'unit':'단위','payTpNm':'급여구분명','mdivCd':'중분류코드','mdivCdNm':'중분류명','ldivCd':'대분류코드','ldivCdNm':'대분류명','ldgrpCd':'대분류군코드','ldgrpCdNm':'대분류군명','ntcNo':'고시번호','engNm':'영문명','kind':'급여구분','source':'원본 출처'}
-DETAIL_ORDER=['mcatCd','itmNm','nomNm','unit','matNm','mnfEntpNm','impEntpNm','adtStaDd','adtEndDd','tmcatPayTpCd','payTpNm','sellEptUnprc','mxUnprc','crspMcatCd','slfBrdnRtCzaApvYn','slfBrdnRtCzbApvYn','slfBrdnRtCzeApvYn','essSelPayDpApvYn','kind','source']
+DETAIL_ORDER=['mcatCd','itmNm','nomNm','unit','matNm','mnfEntpNm','impEntpNm','adtStaDd','adtEndDd','tmcatPayTpCd','payTpNm','sellEptUnprc','mxUnprc','crspMcatCd','slfBrdnRtCzaApvYn','slfBrdnRtCzbApvYn','slfBrdnRtCzeApvYn','slfBrdnRtCzfApvYn','essSelPayDpApvYn','kind','source']
 
 def detail_table(records, expected=()):
     keys=list(dict.fromkeys([*expected,*(k for record in records for k in record)]))
@@ -199,15 +221,20 @@ def reset_page():
     st.session_state['page'] = 0
 
 st.set_page_config(page_title='HISMEDI 치료재료대 조회', layout='wide')
+try:
+    st.set_option('client.disableDataExport', True)
+except Exception:
+    pass
 # Keep the heading below Streamlit's fixed toolbar, with no extra header row on PC.
 previous_choice = st.session_state.get('view_mode', '자동')
 initial_mode = auto_view() if previous_choice == '자동' else previous_choice
-max_width = '1450px' if initial_mode == '표형' else '780px'
+max_width = '1900px' if initial_mode == '표형' else '780px'
 st.markdown("""<style>
 [data-testid="stMainBlockContainer"], .block-container {max-width: """ + max_width + """ !important;}
 [data-testid="stMainBlockContainer"], .block-container {
     padding-top: 4rem !important;
     padding-bottom: 1.5rem !important;
+    padding-left: 1.25rem !important; padding-right: 1.25rem !important;
 }
 [data-testid="stMainBlockContainer"] h2 {padding: 0; margin: 0; line-height: 1.25;}
 [data-testid="stVerticalBlockBorderWrapper"] {overflow-wrap:anywhere;}
@@ -246,6 +273,7 @@ if go and not clear:
     st.session_state['query']=st.session_state.query_input.strip()
     st.session_state['page']=0
     st.session_state.pop('official',None)
+    st.session_state['selection_epoch']=st.session_state.get('selection_epoch',0)+1
 q=st.session_state.get('query','')
 if not q:
     st.info('검색어를 입력하세요. 예: 카테터 5FR')
@@ -259,70 +287,96 @@ if hits.empty:
     st.info('일치하는 품목이 없습니다. 검색어를 줄여 보세요.')
     st.stop()
 def show_detail(i, r):
-    st.caption('마스터파일 원본 항목 전체 (실시간 정보 아님)')
-    local=detail_table([r.to_dict()], COLUMNS)
-    st.dataframe(pd.DataFrame({'항목':local.columns,'조회값':local.iloc[0].values}),hide_index=True,use_container_width=True,height=425)
-    if st.button('심평원 전체 상세 및 변경이력 조회',key=f'official_{i}'):
-        result={'index':i,'portal':[],'api':[],'errors':[],'complete':False}
-        with st.spinner('선택 품목의 심평원 전체 정보 조회 중...'):
+    st.write(f"**{r.itmNm} · {r.mcatCd}**")
+    with st.spinner('심평원 전체 상세정보 조회 중...'):
+        records=[]; complete=False; errors=[]; source='심평원 업무포털'
+        try:
+            records,complete=portal_records(r.mcatCd)
+        except Exception as exc:
+            errors.append('업무포털: '+type(exc).__name__)
+        if not records:
+            source='공식 OpenAPI'
             try:
-                result['portal'],result['complete']=portal_records(r.mcatCd)
+                records=official(r.mcatCd)
             except Exception as exc:
-                result['errors'].append('업무포털: '+type(exc).__name__)
-            if not result['portal'] or not result['complete']:
-                try: result['api']=official(r.mcatCd)
-                except Exception as exc: result['errors'].append('공식 API: '+type(exc).__name__)
-        st.session_state['official']=result
-    result=st.session_state.get('official')
-    if not isinstance(result,dict) or result.get('index')!=i: return
-    for error in result['errors']: st.warning(error+' · 연결 또는 인증 설정 확인')
-    for name,records in [('심평원 업무포털 전체 응답',result['portal']),('공식 OpenAPI 전체 응답',result['api'])]:
-        if not records: continue
-        st.markdown('**'+name+'**')
-        if name.startswith('심평원') and not result['complete']: st.warning('조회 범위 제한: 전체 이력이 아닐 수 있습니다.')
-        if name.startswith('공식'): st.caption('업무포털과 제공 항목 및 이력 범위가 다를 수 있습니다.')
-        records=sorted(records,key=lambda x:(x.get('adtStaDd',''),x.get('adtEndDd','')),reverse=True)
-        full=detail_table(records, FIELD_ORDER if name.startswith('심평원') else ())
-        record=st.selectbox('상세 적용기록 선택',range(len(records)),format_func=lambda n: f"{n+1}. {records[n].get('adtStaDd','')} ~ {records[n].get('adtEndDd','')} | {records[n].get('nomNm','')}",key=f'record_{i}_{name}')
-        st.dataframe(pd.DataFrame({'항목':full.columns,'조회값':full.iloc[record].values}),hide_index=True,use_container_width=True,height=min(850,38+35*len(full.columns)))
-        st.caption(f'전체 반환 기록 {len(full):,}건 · 모든 응답 열 유지')
-        st.dataframe(full,hide_index=True,use_container_width=True,height=min(480,38+35*len(full)))
-        st.download_button('전체 상세 CSV 다운로드',full.to_csv(index=False).encode('utf-8-sig'),file_name=f'HIRA_{r.mcatCd}_detail.csv',mime='text/csv',key=f'download_{i}_{name}')
-    if not result['portal'] and not result['api']: st.info('실시간 상세정보를 받지 못했습니다. 위 마스터파일 정보만 확인 가능합니다.')
+                errors.append('공식 API: '+type(exc).__name__)
+        if not records:
+            source='마스터파일 (실시간 조회 실패)'
+            records=[r.to_dict()]
+    for error in errors: st.warning(error)
+    st.caption(source)
+    if source=='심평원 업무포털' and not complete:
+        st.warning('일부 이력만 반환되었습니다.')
+    if source!='심평원 업무포털':
+        st.caption('업무포털 전체 항목 및 이력을 제공하지 않을 수 있습니다.')
+    today=datetime.now(KST).date().isoformat()
+    def day(x):
+        x=str(x or '')
+        return f'{x[:4]}-{x[4:6]}-{x[6:]}' if re.fullmatch(r'\d{8}',x) else x
+    def rank(x):
+        a,b=day(x.get('adtStaDd')),day(x.get('adtEndDd'))
+        current=(not a or a<=today) and (not b or today<=b)
+        return (current,norm(x.get('nomNm',''))==norm(r.nomNm),norm(x.get('itmNm',''))==norm(r.itmNm),a)
+    records=sorted(records,key=rank,reverse=True)
+    n=0
+    if len(records)>1:
+        n=st.selectbox('적용기록 / 변경이력',range(len(records)),format_func=lambda j: f"{j+1}. {day(records[j].get('adtStaDd'))} ~ {day(records[j].get('adtEndDd'))} | {records[j].get('nomNm','')}",key=f'record_{i}_{source}')
+    full=detail_table(records, FIELD_ORDER if source=='심평원 업무포털' else tuple(EXTRA))
+    # Retain every returned header and distinguish missing from a negative value.
+    st.info(GUIDE)
+    st.dataframe(pd.DataFrame({'항목':full.columns,'조회값':full.iloc[n].values}),hide_index=True,use_container_width=True,height=min(850,38+35*len(full.columns)))
 
-size=50 if mode == '표형' else 20
+# A dialog avoids adding a second permanent result panel below the table.
+if hasattr(st,'dialog'):
+    @st.dialog('치료재료 전체 상세정보',width='large')
+    def detail_dialog(i):
+        show_detail(i,df.loc[i])
+else:
+    def detail_dialog(i):
+        show_detail(i,df.loc[i])
+
+size=50 if mode=='표형' else 20
 last=(len(hits)-1)//size
 page=min(st.session_state.get('page',0),last)
 st.session_state['page']=page
 visible=hits.iloc[page*size:(page+1)*size]
-if mode == '표형':
-    labels={'mcatCd':'코드','itmNm':'품목명','nomNm':'규격','unit':'단위','kind':'급여구분','mxUnprc':'상한금액','mnfEntpNm':'제조회사','impEntpNm':'수입(판매)업소','adtStaDd':'적용시작일'}
+labels={'mcatCd':'코드','itmNm':'품목명','nomNm':'규격','unit':'단위','kind':'급여구분','mxUnprc':'상한가','adtStaDd':'적용시작일',**EXTRA,'mnfEntpNm':'제조회사','impEntpNm':'수입(판매)업소'}
+if mode=='표형':
     table=visible[list(labels)].copy()
     table['mxUnprc']=table['mxUnprc'].map(money)
-    st.dataframe(table.rename(columns=labels),hide_index=True,use_container_width=True,height=min(650, 38+35*len(table)))
-    options=list(visible.index)
-    def item_label(i):
-        r=visible.loc[i]
-        return f'{r.mcatCd} | {r.itmNm} | {r.nomNm}'
-    selected=st.selectbox('상세정보 및 공식 API 확인할 품목', [None]+options, format_func=lambda i: '품목 선택' if i is None else item_label(i), key=f'detail_{page}_{q}')
-    if selected is not None:
-        with st.container(border=True):
-            r=visible.loc[selected]
-            st.write(r.itmNm, r.mcatCd, money(r.mxUnprc))
-            show_detail(selected,r)
+    for col in EXTRA:
+        table[col]=table[col].replace('', '—')
+    table=table.rename(columns=labels)
+    widths=[82,250,65,45,90,85,94,38,38,38,38,76,130,115]
+    hints={label:f'본인부담률 {label} ({rate}%) 인정여부' for label,rate in RATE_LABELS.items()}
+    hints['중복인정']='급여와 선별급여(50%, 80%, 90%) 중복인정 여부'
+    config={name:st.column_config.TextColumn(name,width=w,help=hints.get(name,name)) for name,w in zip(table.columns,widths)}
+    st.caption('행 왼쪽 선택란을 클릭하면 심평원 전체 상세정보가 열립니다. A=50% · B=80% · E=90% · F=95% · —=미제공')
+    epoch=st.session_state.get('selection_epoch',0)
+    table_key=f'results_{epoch}_{page}_{q}_{CSV.stat().st_mtime_ns}'
+    event=st.dataframe(table,hide_index=True,use_container_width=True,height=min(700,38+35*len(table)),column_config=config,key=table_key,on_select='rerun',selection_mode='single-row')
+    rows=event.selection.rows
+    signature=(table_key,tuple(rows))
+    if signature!=st.session_state.get('last_selection'):
+        st.session_state['last_selection']=signature
+        if rows and 0<=rows[0]<len(visible):
+            detail_dialog(visible.index[rows[0]])
 else:
     for i,r in visible.iterrows():
         with st.container(border=True):
             st.write(r.itmNm)
             st.caption(f'{r.mcatCd} · {r.kind}')
-            st.write(f'상한금액: **{money(r.mxUnprc)}**')
-            st.write(f'규격: {r.nomNm}  /  단위: {r.unit}')
-            with st.expander('상세정보'):
-                show_detail(i,r)
-a,b,c=st.columns([1,1,1]);
-def move(delta):
-    st.session_state['page']=max(0,min(last,page+delta))
-a.button('이전',disabled=page==0,on_click=move,args=(-1,),use_container_width=True)
-b.caption(f'{page+1} / {last+1} 페이지')
-c.button('다음',disabled=page==last,on_click=move,args=(1,),use_container_width=True)
-st.download_button('검색결과 CSV',hits.to_csv(index=False).encode('utf-8-sig'),file_name='HIRA_search.csv',mime='text/csv')
+            st.write(f'상한가: **{money(r.mxUnprc)}** · 적용: {r.adtStaDd}')
+            st.write(f'규격: {r.nomNm} / 단위: {r.unit}')
+            st.caption(' · '.join(f'{label}: {r[k] or "—"}' for k,label in EXTRA.items()))
+            st.caption(f'{r.mnfEntpNm} / {r.impEntpNm}')
+            if st.button('전체 상세정보',key=f'open_{i}',use_container_width=True):
+                detail_dialog(i)
+if last:
+    a,b,c=st.columns(3)
+    def move(delta):
+        st.session_state['page']=max(0,min(last,page+delta))
+        st.session_state['last_selection']=None
+    a.button('이전',disabled=page==0,on_click=move,args=(-1,),use_container_width=True)
+    b.caption(f'{page+1} / {last+1} 페이지')
+    c.button('다음',disabled=page==last,on_click=move,args=(1,),use_container_width=True)
