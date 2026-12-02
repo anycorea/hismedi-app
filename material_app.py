@@ -1817,9 +1817,9 @@ def render_workspace(user):
         hira=change=new=False
         if master:
             with c:
-                x,y,z,w=st.columns([1.3,1,1,1.15],gap='small');history_clicked=x.button('신청·처리 관리',key='hm_history_open',use_container_width=True);hira=y.button('심평원 조회',use_container_width=True);change=z.button('변경 검토',use_container_width=True);new=w.button('＋ 신규등록',type='primary',use_container_width=True)
+                x,y,z,w=st.columns([1.3,1,1,1.15],gap='small');history_clicked=x.button('신청·처리 관리',key='hm_history_open',type='primary',use_container_width=True);hira=y.button('심평원 조회',use_container_width=True);change=z.button('변경 검토',use_container_width=True);new=w.button('＋ 신규등록',type='primary',use_container_width=True)
         else:
-            history_clicked=c.button('신청·처리 관리',key='hm_history_open',use_container_width=True)
+            history_clicked=c.button('신청·처리 관리',key='hm_history_open',type='primary',use_container_width=True)
         a,b,c,d,e=st.columns([1.3,3,1.2,1.3,1],vertical_alignment='bottom',gap='small')
         names=(['전체'] if master else [])+list(deps)
         default='전체' if master else user.get('소속부서','')
