@@ -10,7 +10,7 @@ BASE=Path(__file__).resolve().parent
 CSV=BASE/'hira_catalog_index.csv'
 META=BASE/'hira_catalog_update_status.json'
 ORIGIN='https://www.hira.or.kr'
-LIST=ORIGIN+'/rc/drug/insuadtcrtr/bbsList.do?pgmid=HIRAA030069000400'
+LIST=ORIGIN+'/rc/insu/insuadtcrtr/InsuAdtCrtrList.do?pgmid=HIRAA030069000400'
 KNOWN=ORIGIN+'/rc/drug/insuadtcrtr/bbsView.do?brdBltNo=53031&brdScnBltNo=4&pgmid=HIRAA030069000400'
 CORE=['mcatCd','itmNm','nomNm','unit','mnfEntpNm','impEntpNm','mxUnprc','adtStaDd','adtEndDd','source','kind']
 KINDS={'급여_품목(인체조직포함)':'급여','비급여_품목(인체조직포함)':'비급여','100분의100미만본인부담_품목':'급여','정액수가_품목':'정액수가','허가초과_품목':'급여'}
@@ -83,17 +83,26 @@ def download_latest(folder):
         candidates=[]
         today=dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date()
         try:
-            for route in ('/rc/dru/insadctr/bbsList.do','/rc/drug/insuadtcrtr/bbsList.do'):
-                url=ORIGIN+route+'?pgmid=HIRAA030069000400'
+            for url in (LIST,):
                 try:
                     response=page.goto(url,wait_until='domcontentloaded',timeout=45000)
                     print('Listing:', page.url, 'HTTP', response.status if response else None, flush=True)
                     page.locator('body').wait_for()
+                    if not response or response.status >= 400: raise RuntimeError('목록 HTTP 오류')
+                    # The official listing defaults to 고시; master files live under 자료실.
+                    page.get_by_text(re.compile(r'^자료실\s*\(')).first.click()
+                    page.wait_for_timeout(1500)
+                    search=page.get_by_placeholder('검색어를 입력하세요',exact=True)
+                    search.fill('재료대 파일')
+                    page.get_by_text('검색',exact=True).first.click()
+                    page.wait_for_timeout(1500)
+                    (diagnostics/'listing.html').write_text(page.content(),encoding='utf-8')
+                    (diagnostics/'listing.txt').write_text(page.url+'\n'+page.locator('body').inner_text(),encoding='utf-8')
                     for i in range(8):
                         links=page.locator('a').all()
                         for link in links:
                             title=' '.join(link.inner_text().split())
-                            if '치료재료' not in title or not re.search(r'재료대\s*파일',title) or '일부개정' in title:continue
+                            if '치료재료' not in title or not re.search(r'재료대\s*파일',title) or ('일부개정' in title and '재료대 파일' not in title):continue
                             ds=dates(title)
                             if ds and max(ds)<=today:candidates.append((max(ds),title))
                         if candidates:break
@@ -109,6 +118,7 @@ def download_latest(folder):
             if not allowed(page.url):raise RuntimeError('비공식 출처')
             if '마스터파일' not in page.locator('body').inner_text():raise RuntimeError('마스터파일 분류 확인 실패')
         except Exception:
+            (diagnostics/'page.html').write_text(page.content(),encoding='utf-8')
             (diagnostics/'page.txt').write_text(page.url+'\n'+page.locator('body').inner_text()[:20000],encoding='utf-8')
             page.screenshot(path=str(diagnostics/'page.png'),full_page=True)
             raise
