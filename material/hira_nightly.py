@@ -66,7 +66,7 @@ def main():
     stats={'total':None,'checked':0,'created':0,'ambiguous':0,'errors':0}
     state='실패'; note='점검 중단'
     try:
-        check(book,key,stats)
+        check(book,key,stats,run_id)
         state='확인필요' if stats['ambiguous'] or not stats['total'] else '완료'
         note='신규 승인대기만 등록; 확인필요는 품목 건수'
     except Exception as exc:
@@ -78,7 +78,7 @@ def main():
         if row is None: raise RuntimeError('Check log row missing')
         sheet.update(range_name=f'A{row}:J{row}',values=[[run_id,started,datetime.now(KST).isoformat(timespec='seconds'),state,stats['total'] if stats['total'] is not None else '',stats['checked'],stats['created'],stats['ambiguous'],stats['errors'],note]],value_input_option='RAW')
 
-def check(book,key,stats):
+def check(book,key,stats,run_id):
     mh,master=read_rows(book.worksheet('Hospital_Master'))
     if not all(k in mh for k in ('병원품목ID','Hira_코드','Hira_상한금액','사용여부')):
         raise ValueError('Hospital_Master schema mismatch')
@@ -91,7 +91,7 @@ def check(book,key,stats):
             by_code[code].append(r)
     stats['total']=len(by_code)
     pending={(r.get('병원품목ID'),r.get('변경항목'),r.get('신규값')) for r in changes if r.get('상태')=='대기'}
-    prepared=[];failed=[];ambiguous=[];checked=0
+    prepared=[];failed=[];ambiguous=[];checked=0; review=[]
     session=requests.Session()
     for code,rows in sorted(by_code.items()):
         try:
@@ -102,13 +102,15 @@ def check(book,key,stats):
                 matched,reason=resolve_record(official,hospital,datetime.now(KST).date())
                 if not matched:
                     stats['ambiguous']+=1
-                    ambiguous.append(f'{code}/{hospital.get("병원품목ID")}: {reason}')
+                    ambiguous.append(reason)
+                    review.append([run_id,hospital.get("병원품목ID",""),code,"확인필요",reason])
                     continue
                 old_price=re.sub(r'[\s,₩원]','',tidy(hospital.get('Hira_상한금액')))
                 new_price=re.sub(r'[\s,₩원]','',tidy(matched.get('mxUnprc')))
                 if not all(re.fullmatch(r'\d+(?:\.\d+)?',v) for v in (old_price,new_price)):
                     stats['ambiguous']+=1
                     ambiguous.append('상한금액 미등록 또는 비교 불가')
+                    review.append([run_id,hospital.get('병원품목ID',''),code,'확인필요','병원 상한가 미등록 또는 형식 오류' if not re.fullmatch(r'\d+(?:\.\d+)?',old_price) else '심평원 상한가 미제공 또는 형식 오류'])
                     continue
                 changed=price_change(hospital,matched)
                 if not changed:continue
@@ -122,7 +124,19 @@ def check(book,key,stats):
         except Exception as exc:
             stats['errors']+=1
             failed.append(f'{code}: {type(exc).__name__}')
+            review.append([run_id,'',code,'조회오류',type(exc).__name__])
         time.sleep(0.25)
+    headers=['실행ID','병원품목ID','Hira_코드','구분','사유']
+    try:
+        detail=book.worksheet('HIRA_Check_Detail')
+    except WorksheetNotFound:
+        detail=book.add_worksheet(title='HIRA_Check_Detail',rows=1000,cols=len(headers))
+    if not detail.row_values(1):
+        detail.update(range_name='A1:E1',values=[headers],value_input_option='RAW')
+    elif detail.row_values(1)!=headers:
+        raise ValueError('HIRA_Check_Detail schema mismatch')
+    if review:
+        detail.append_rows(review,value_input_option='RAW')
     if prepared:
         book.worksheet('HIRA_Change').append_rows(prepared,value_input_option='RAW')
         stats['created']=len(prepared)
