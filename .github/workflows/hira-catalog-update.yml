@@ -1,0 +1,46 @@
+name: HIRA Catalog Update
+on:
+  schedule:
+    - cron: '0 20 * * *' # KST 05:00
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: hira-catalog-update
+  cancel-in-progress: false
+jobs:
+  catalog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas openpyxl xlrd playwright
+      - run: python -m playwright install --with-deps chromium
+      - name: Collect and validate
+        env:
+          ENABLE: ${{ vars.HIRA_CATALOG_AUTO_APPLY }}
+        run: |
+          if [ "$ENABLE" = "true" ]; then
+            python material/hira_catalog_update.py --apply
+          else
+            python material/hira_catalog_update.py
+          fi
+      - name: Save validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hira-catalog-validation
+          path: hira_validation/
+          if-no-files-found: ignore
+      - name: Commit verified changes
+        if: vars.HIRA_CATALOG_AUTO_APPLY == 'true'
+        run: |
+          git add material/hira_catalog_index.csv material/hira_catalog_update_status.json
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Update verified HIRA catalog'
+          git push
