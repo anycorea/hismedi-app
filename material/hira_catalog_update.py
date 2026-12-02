@@ -139,18 +139,31 @@ def unpack_master(zip_path, folder, effective):
     if {r[2] for r in result}!={'급여','비급여','정액수가'}:raise ValueError('급여/비급여/정액수가 원본 누락')
     return result
 
-def ssv_payload(fields, values):
+def ssv_payload(fields, values, cookies=None, null_marker=''):
     rs,us='\x1e','\x1f'
+    cookies=cookies or {}
     menu='menuId menuNm urlDtlAddr sysCd scnId locToDown hiSysCd bPopupYn seAdtYn formId winId params'.split()
-    return rs.join(['SSV:utf-8','Dataset:dsParam', '_RowType_'+us+us.join(f'{k}:STRING(256)' for k in fields),us.join(['N',*[values.get(k,'') for k in fields]]),'Dataset:gdsCurrentMenu','_RowType_'+us+us.join(f'{k}:STRING(256)' for k in menu),'','']).encode('utf-8')
+    # Global SSV variables observed in the public portal's normal request.
+    # Only fresh session values from this browser context are used.
+    globals_=[
+        'JSESSIONID='+cookies.get('JSESSIONID','null'),
+        'BIZINTERSESSION=',
+        'WMONID='+cookies.get('WMONID',''),
+        'browserType=Chrome','osVersion=Linux',
+        'navigatorName=Chrome','navigatorVersion=132',
+    ]
+    return rs.join(['SSV:utf-8',*globals_,'Dataset:dsParam', '_RowType_'+us+us.join(f'{k}:STRING(256)' for k in fields),us.join(['N',*[values.get(k, null_marker) for k in fields]]),'Dataset:gdsCurrentMenu','_RowType_'+us+us.join(f'{k}:STRING(256)' for k in menu),'','']).encode('utf-8')
 
 def probe_listing(context, today):
     fields='brdTyBltNo bltNo totCnt currentPage recordCountPerPage firstIndex lastIndex bbsId cbSearchCnd edSearchWrd nttId atchFileId codeId catType01Val catType02Val catType03Val'.split()
     values={'currentPage':'1','recordCountPerPage':'20','firstIndex':'0','lastIndex':'20','bbsId':BOARD,'cbSearchCnd':'all'}
-    response=context.request.post('https://biz.hira.or.kr/qya/bbs/selectComBbsList.ndo',data=ssv_payload(fields,values),headers={'Content-Type':'text/xml','Accept':'application/xml, text/xml, */*','Referer':PORTAL,'Origin':'https://biz.hira.or.kr','X-Requested-With':'XMLHttpRequest'},timeout=30000,max_redirects=0)
-    print('직접 목록 HTTP:',response.status,flush=True)
+    cookies={c['name']:c['value'] for c in context.cookies('https://biz.hira.or.kr')}
+    print('신규 세션 초기화: WMONID 존재=',bool(cookies.get('WMONID')),flush=True)
+    response=context.request.post('https://biz.hira.or.kr/qya/bbs/selectComBbsList.ndo',data=ssv_payload(fields,values,cookies),headers={'Content-Type':'text/xml','Accept':'application/xml, text/xml, */*','Referer':PORTAL,'Origin':'https://biz.hira.or.kr','X-Requested-With':'XMLHttpRequest','Cache-Control':'no-cache, no-store','Pragma':'no-cache','Expires':'-1','If-Modified-Since':'Thu, 01 Jun 1970 00:00:00 GMT'},timeout=30000,max_redirects=0)
+    body=response.body()
+    print('직접 목록 HTTP:',response.status,'응답 길이:',len(body),'SSV 여부:',body.lstrip(b'\xef\xbb\xbf').upper().startswith(b'SSV:'),flush=True)
     if response.status!=200:raise RuntimeError('직접 목록 요청 실패')
-    rows=parse_listing(response.body().decode('utf-8-sig'))
+    rows=parse_listing(body.decode('utf-8-sig'))
     effective,row=select_master(rows,today)
     print('직접 목록 성공:',len(rows),'건 /',row['nttId'],row['nttSj'],flush=True)
     return effective,row
@@ -171,6 +184,14 @@ def download_latest(folder):
         browser=p.chromium.launch(headless=True)
         page=browser.new_page(accept_downloads=True,locale='ko-KR',viewport={'width':1600,'height':1100})
         page.set_default_timeout(25000)
+        events=[]
+        def record_response(r):
+            u=urlparse(r.url)
+            if u.hostname=='biz.hira.or.kr' and (r.status>=400 or u.path.endswith(('.js','.ndo'))):
+                events.append({'path':u.path,'status':r.status})
+        page.on('response',record_response)
+        page.on('pageerror',lambda exc: events.append({'event':'javascript_error','type':type(exc).__name__}))
+        page.on('requestfailed',lambda req: events.append({'event':'request_failed','path':urlparse(req.url).path}) )
         try:
             # Establish a fresh public browsing session; never replay captured cookies.
             home=page.goto('https://biz.hira.or.kr/index.do',wait_until='domcontentloaded',timeout=60000)
@@ -226,6 +247,9 @@ def download_latest(folder):
             except Exception:pass
             print('실패 단계: 업무포털 목록/상세/다운로드. portal.png 확인',flush=True)
             print('현재 페이지 제목:',page.title(), '프레임 수:',len(page.frames),flush=True)
+            report={'frames':[{'host':urlparse(f.url).hostname,'path':urlparse(f.url).path} for f in page.frames], 'events':events[-150:]}
+            (diagnostics/'network_diagnostics.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+            print('네트워크 오류 요약:',json.dumps([e for e in events if e.get('status',0)>=400 or 'event' in e][-15:],ensure_ascii=False),flush=True)
             raise
         finally:browser.close()
 
