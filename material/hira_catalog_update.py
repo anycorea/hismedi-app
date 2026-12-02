@@ -9,9 +9,6 @@ import pandas as pd
 BASE=Path(__file__).resolve().parent
 CSV=BASE/'hira_catalog_index.csv'
 META=BASE/'hira_catalog_update_status.json'
-ORIGIN='https://www.hira.or.kr'
-LIST=ORIGIN+'/rc/insu/insuadtcrtr/InsuAdtCrtrList.do?pgmid=HIRAA030069000400'
-KNOWN=ORIGIN+'/rc/drug/insuadtcrtr/bbsView.do?brdBltNo=53031&brdScnBltNo=4&pgmid=HIRAA030069000400'
 CORE=['mcatCd','itmNm','nomNm','unit','mnfEntpNm','impEntpNm','mxUnprc','adtStaDd','adtEndDd','source','kind']
 KINDS={'급여_품목(인체조직포함)':'급여','비급여_품목(인체조직포함)':'비급여','100분의100미만본인부담_품목':'급여','정액수가_품목':'정액수가','허가초과_품목':'급여'}
 FLAGS=['slfBrdnRtCzaApvYn','slfBrdnRtCzbApvYn','slfBrdnRtCzeApvYn','slfBrdnRtCzfApvYn','essSelPayDpApvYn']
@@ -70,67 +67,131 @@ def parse_book(path, filename, category):
     if category=='급여' and not set([*FLAGS[:3],FLAGS[-1]])<=fields_seen:raise ValueError('급여 원본 A/B/E/중복인정 헤더 누락')
     return out
 
-def allowed(url):return urlparse(url).scheme=='https' and urlparse(url).hostname in ('www.hira.or.kr','hira.or.kr')
+PORTAL = 'https://biz.hira.or.kr/popup.ndo?formname=qya_bizcom%3A%3AInfoBank.xfdl&framename=InfoBank'
+BOARD = 'BBSMSTR_000000000674'
+
+def parse_listing(raw):
+    # Split on SSV separators, not newlines: HTML bodies contain many newlines.
+    if not raw.lstrip('\ufeff').upper().startswith('SSV:'):
+        raise ValueError('SSV 목록 응답 아님')
+    rows=[]; fields=[]; dataset=''; success=False
+    for token in raw.split('\x1e'):
+        token=token.strip('\r\n')
+        if token.startswith('ErrorCode'):
+            success=token.partition('=')[2].strip()=='0'
+        elif token.startswith('Dataset:'):
+            dataset=token.partition(':')[2].strip(); fields=[]
+        elif token.startswith('_RowType_'):
+            fields=[x.split(':',1)[0] for x in token.split('\x1f')[1:]]
+        elif dataset=='dsMain' and token.startswith('N\x1f') and fields:
+            values=token.split('\x1f')[1:]
+            if len(values)!=len(fields):
+                raise ValueError('SSV 컬럼 수 불일치')
+            row=dict(zip(fields,values))
+            if row.get('bbsId')==BOARD:rows.append(row)
+    if not success or not rows:raise ValueError('SSV 목록 정상 응답 확인 실패')
+    return rows
+
+def select_master(rows, today):
+    candidates=[]
+    for row in rows:
+        title=row.get('nttSj','')
+        if not re.search(r'\(재료대\s*파일\)', title):continue
+        if not row.get('atchFileId','').startswith('FILE_'):continue
+        m=re.search(r'\((20\d{2})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})\s*\.\s*고시\)',title)
+        if not m:continue
+        effective=dt.date(*map(int,m.groups()))
+        if effective<=today:
+            candidates.append((effective,row.get('lastUpdusrPnttm',''),int(row['nttId']),row))
+    if not candidates:raise ValueError('적용 가능한 재료대 전체 목록 게시물 없음')
+    effective,_,_,row=max(candidates,key=lambda x:x[:3])
+    if effective<today.replace(day=1):raise ValueError(f'당월 전체 목록 미확인: {effective}')
+    return effective,row
+
+def visible_text(page, text, exact=True):
+    for frame in page.frames:
+        loc=frame.get_by_text(text,exact=exact)
+        for i in range(loc.count()):
+            el=loc.nth(i)
+            if el.is_visible():return el
+    raise RuntimeError(f'화면 항목 확인 실패: {str(text)[:100]}')
+
+def unpack_master(zip_path, folder, effective):
+    import zipfile
+    result=[]
+    with zipfile.ZipFile(zip_path) as z:
+        members=z.infolist()
+        if len(members)>30 or sum(i.file_size for i in members)>200_000_000:raise ValueError('ZIP 크기 제한 초과')
+        if z.testzip():raise ValueError('ZIP 손상')
+        for member in members:
+            name=Path(member.filename.replace(chr(92),'/')).name
+            if not member.flag_bits & 0x800:
+                try:name=name.encode('cp437').decode('cp949')
+                except (UnicodeError,LookupError):pass
+            if Path(name).suffix.lower() not in ('.xlsx','.xls'):continue
+            match=re.search(r'파일\s*\((급여|비급여|정액수가)\)',name)
+            if not match:continue
+            category=match.group(1)
+            if effective not in dates(name):raise ValueError(f'첨부 적용일 불일치: {name}')
+            if any(r[2]==category for r in result):raise ValueError(f'중복 첨부 분류: {category}')
+            path=folder/(category+Path(name).suffix.lower())
+            path.write_bytes(z.read(member));result.append((path,name,category))
+    if {r[2] for r in result}!={'급여','비급여','정액수가'}:raise ValueError('급여/비급여/정액수가 원본 누락')
+    return result
 
 def download_latest(folder):
     from playwright.sync_api import sync_playwright
+    diagnostics=Path('hira_validation');diagnostics.mkdir(exist_ok=True)
+    today=dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date()
     with sync_playwright() as p:
         browser=p.chromium.launch(headless=True)
-        page=browser.new_page(accept_downloads=True,locale='ko-KR')
-        page.set_default_timeout(20000)
-        # Reopen the official listing directly; never depend on a detail-page button.
-        diagnostics=Path('hira_validation');diagnostics.mkdir(exist_ok=True)
-        candidates=[]
-        today=dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date()
+        page=browser.new_page(accept_downloads=True,locale='ko-KR',viewport={'width':1600,'height':1100})
+        page.set_default_timeout(25000)
         try:
-            for url in (LIST,):
-                try:
-                    response=page.goto(url,wait_until='domcontentloaded',timeout=45000)
-                    print('Listing:', page.url, 'HTTP', response.status if response else None, flush=True)
-                    page.locator('body').wait_for()
-                    if not response or response.status >= 400: raise RuntimeError('목록 HTTP 오류')
-                    # The official listing defaults to 고시; master files live under 자료실.
-                    page.get_by_text(re.compile(r'^자료실\s*\(')).first.click()
-                    page.wait_for_timeout(1500)
-                    search=page.get_by_placeholder('검색어를 입력하세요',exact=True)
-                    search.fill('재료대 파일')
-                    page.get_by_text('검색',exact=True).first.click()
-                    page.wait_for_timeout(1500)
-                    (diagnostics/'listing.html').write_text(page.content(),encoding='utf-8')
-                    (diagnostics/'listing.txt').write_text(page.url+'\n'+page.locator('body').inner_text(),encoding='utf-8')
-                    for i in range(8):
-                        links=page.locator('a').all()
-                        for link in links:
-                            title=' '.join(link.inner_text().split())
-                            if '치료재료' not in title or not re.search(r'재료대\s*파일',title) or ('일부개정' in title and '재료대 파일' not in title):continue
-                            ds=dates(title)
-                            if ds and max(ds)<=today:candidates.append((max(ds),title))
-                        if candidates:break
-                        nxt=page.locator('a,button').filter(has_text=re.compile(r'^\s*'+str(i+2)+r'\s*$'))
-                        if not nxt.count():break
-                        nxt.first.click();page.wait_for_load_state('domcontentloaded');page.wait_for_timeout(600)
-                    if candidates:break
-                except Exception as exc:print('Listing attempt failed:',type(exc).__name__,str(exc)[:300],flush=True)
-            if not candidates:raise RuntimeError('공식 목록에서 적용 가능한 전체 마스터 게시물을 찾지 못했습니다. 진단 파일을 확인하세요.')
-            effective,title=max(candidates)
-            if effective<today.replace(day=1):raise RuntimeError(f'당월 전체 마스터 미확인: {effective}')
-            page.get_by_role('link',name=title,exact=True).first.click();page.wait_for_load_state('domcontentloaded')
-            if not allowed(page.url):raise RuntimeError('비공식 출처')
-            if '마스터파일' not in page.locator('body').inner_text():raise RuntimeError('마스터파일 분류 확인 실패')
+            response=page.goto(PORTAL,wait_until='domcontentloaded',timeout=60000)
+            if not response or response.status>=400:raise RuntimeError('업무포털 초기 접속 실패')
+            page.get_by_text('치료재료목록파일',exact=True).first.wait_for(timeout=60000)
+            with page.expect_response(lambda r: '/qya/bbs/selectComBbsList.ndo' in r.url and r.request.method=='POST',timeout=60000) as event:
+                visible_text(page,'치료재료목록파일').click()
+            res=event.value
+            if res.status!=200:raise RuntimeError(f'목록 HTTP {res.status}')
+            rows=parse_listing(res.body().decode('utf-8-sig'))
+            effective,row=select_master(rows,today)
+            title=row['nttSj']; print('선택 게시물:',row['nttId'],title,'수정:',row['lastUpdusrPnttm'],flush=True)
+            (diagnostics/'selected.json').write_text(json.dumps({k:row[k] for k in ('nttId','nttSj','lastUpdusrPnttm','atchFileId')},ensure_ascii=False),encoding='utf-8')
+            # Use the normal portal UI so the server's download parameters are generated afresh.
+            page.get_by_text(title,exact=True).first.wait_for(timeout=30000)
+            with page.expect_response(lambda r: '/qya/bbs/selectComBbsDetail.ndo' in r.url and r.request.method=='POST',timeout=30000) as detail:
+                visible_text(page,title).dblclick()
+            if detail.value.status!=200:raise RuntimeError('게시물 상세 HTTP 오류')
+            page.get_by_text('다운로드',exact=True).first.wait_for(timeout=40000)
+            # Select the attachment grid header checkbox, scoped to the grid when possible.
+            header=None
+            for frame in page.frames:
+                for loc in [frame.get_by_role('checkbox'),frame.locator('input[type=checkbox]'),frame.locator('[id*="head"][id*="checkbox" i]')]:
+                    for i in range(loc.count()):
+                        el=loc.nth(i)
+                        if el.is_visible():header=el;break
+                    if header is not None:break
+                if header is not None:break
+            if header is None:raise RuntimeError('첨부 전체 선택 체크박스 확인 실패')
+            if header.get_attribute('aria-checked')!='true':
+                if header.evaluate('(el)=>el.tagName==="INPUT" && el.type==="checkbox"'):header.check()
+                else:header.click()
+            with page.expect_download(timeout=120000) as download_event:
+                visible_text(page,'다운로드').click()
+            dl=download_event.value
+            if urlparse(dl.url).hostname!='biz.hira.or.kr':raise ValueError('다운로드 출처 확인 실패')
+            archive=folder/'master.zip';dl.save_as(archive)
+            results=unpack_master(archive,folder,effective)
+            return results,effective,PORTAL
         except Exception:
-            (diagnostics/'page.html').write_text(page.content(),encoding='utf-8')
-            (diagnostics/'page.txt').write_text(page.url+'\n'+page.locator('body').inner_text()[:20000],encoding='utf-8')
-            page.screenshot(path=str(diagnostics/'page.png'),full_page=True)
+            # Do not save raw HTML, request bodies, cookies or tokens in artifacts.
+            try:page.screenshot(path=str(diagnostics/'portal.png'),full_page=True,timeout=10000)
+            except Exception:pass
+            print('실패 단계: 업무포털 목록/상세/다운로드. portal.png 확인',flush=True)
             raise
-        results=[]
-        for category in ['급여','비급여','정액수가']:
-            links=page.locator('a,button').filter(has_text=re.compile(r'파일\s*\('+category+r'\)'))
-            if links.count()!=1:raise RuntimeError(f'{category} 첨부 링크 유일하게 확인되지 않음: {links.count()}')
-            with page.expect_download(timeout=60000) as event:links.first.click()
-            download=event.value; name=Path(download.suggested_filename).name
-            if not allowed(download.url) or Path(name).suffix.lower() not in ('.xls','.xlsx'):raise RuntimeError('공식 엑셀 다운로드 확인 실패')
-            path=folder/name;download.save_as(path);results.append((path,name,category))
-        url=page.url;browser.close();return results,effective,url
+        finally:browser.close()
 
 def build(old, files, effective):
     old_dates=[d for s in old.source.unique() for d in dates(s)]
