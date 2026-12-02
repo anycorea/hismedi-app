@@ -2,6 +2,7 @@
 # 기존 material_app.py의 로그인 디자인/시작 화면을 이식했습니다.
 from __future__ import annotations
 import base64, hashlib, hmac, json, logging, re, secrets, uuid, time
+from html import escape
 import requests
 import xml.etree.ElementTree as ET
 from urllib.parse import unquote
@@ -236,6 +237,15 @@ def selection_table(items,key):
     indexes=event.selection.rows
     return items[indexes[0]] if indexes and indexes[0]<len(items) else None
 
+def centered_metric(container, label, value):
+    container.markdown(
+        '<div class="hm-stat"><div class="hm-stat-label">'
+        + escape(str(label)) + '</div><div class="hm-stat-value">'
+        + escape(str(value)) + '</div></div>',
+        unsafe_allow_html=True,
+    )
+
+
 def render_style():
     st.markdown("""
     <style>
@@ -244,22 +254,9 @@ def render_style():
     [data-testid="stDataFrame"] {font-size:12px!important;}
     [data-testid="stMain"] [role="radiogroup"] label p{font-size:13px!important;}
     [data-testid="stMain"] [data-testid="stDataFrame"]{max-width:100%;}
-    [data-testid="stMetric"] [data-testid="stMetricValue"] {font-size:1.35rem!important;}
-    [data-testid="stMetric"] {
-        text-align: center !important;
-    }
-    [data-testid="stMetricLabel"] {
-        justify-content: center !important;
-    }
-    [data-testid="stMetricValue"] {
-        text-align: center !important;
-        justify-content: center !important;
-        width: 100% !important;
-    }
-    [data-testid="stMetricValue"] > div {
-        width: 100% !important;
-        text-align: center !important;
-    }
+    .hm-stat {width:100%; text-align:center; padding:2px 0; line-height:1.35;}
+    .hm-stat-label {font-size:.85rem; font-weight:500; text-align:center; margin-bottom:4px;}
+    .hm-stat-value {font-size:1.45rem; font-weight:700; text-align:center; font-variant-numeric:tabular-nums;}
     [data-testid="stMain"] [role="radiogroup"] {gap:.4rem!important;flex-wrap:wrap!important;}
     [data-testid="stMain"] [role="radiogroup"] label {padding:.35rem .65rem!important;border-radius:7px!important;background:#f5f8fc!important;border:1px solid #dce5f0!important;}
     h2 {font-size: 1.18rem !important;}
@@ -991,7 +988,7 @@ def render_inventory(user, preselected=None, selected_department=None):
     if not selected:return
     iid=selected['병원품목ID']; old=next((r for r in mine if r['병원품목ID']==iid),None)
     if old:
-        st.metric('기존 현재고',f"{balances.get((code,iid),0):,} {old.get('재고단위') or pack_details(selected)[1]}")
+        centered_metric(st, '기존 현재고',f"{balances.get((code,iid),0):,} {old.get('재고단위') or pack_details(selected)[1]}")
         mode=st.radio('작업',['실사조정','사용 차감'],horizontal=True)
     else:
         st.info('처음 등록하는 품목입니다. 초기재고 수량을 입력하세요.')
@@ -1404,20 +1401,20 @@ def render_hira_changes():
 
             a, b, c, d = st.columns(4)
 
-            a.metric(
+            centered_metric(a, 
                 '점검 코드',
                 f"{latest.get('점검코드') or '—'} / "
                 f"{latest.get('대상코드') or '—'}"
             )
-            b.metric(
+            centered_metric(b, 
                 '신규 변경',
                 latest.get('신규승인대기') or '—'
             )
-            c.metric(
+            centered_metric(c, 
                 '확인 필요',
                 latest.get('확인필요') or '—'
             )
-            d.metric(
+            centered_metric(d, 
                 '조회 오류',
                 latest.get('조회오류') or '—'
             )
@@ -1560,7 +1557,7 @@ def render_hira_changes():
             set_fields('HIRA_Change',row,{'상태':decision,'승인자':st.session_state.employee_id,'승인일시':now(),'반영일시':now() if decision=='승인' else ''},ch)
             st.success(f'{decision} 완료');st.rerun()
         except (ValueError,PermissionError) as exc:st.error(str(exc))
-    st.caption('정기 자동 실행은 GitHub Actions가 추가되어야 동작합니다. 현재 화면의 점검은 MASTER 수동 실행입니다.')
+    st.caption('정기 자동점검은 GitHub Actions에서 실행됩니다. 위 조회·비교 버튼은 MASTER 수동 점검용입니다.')
 
 def initialize_master_if_needed(users,headers):
     masters=[r for r in users if r.get('권한','').upper()=='MASTER' and active(r.get('사용여부'))]
@@ -1600,11 +1597,11 @@ def render_workspace_header(user):
     with heading:
         st.markdown('### HISMEDI 물품관리')
         st.caption('병원 통합품목 · 신청/처리 · 재고')
-    a.metric('전체 품목',f'{len(items):,}')
-    b.metric('신청 대기',f"{sum(r.get('처리상태')=='신청' for r in req):,}")
-    c.metric('수령 대기',f"{sum(r.get('처리상태') in ('승인','출고') for r in req):,}")
+    centered_metric(a, '전체 품목',f'{len(items):,}')
+    centered_metric(b, '신청 대기',f"{sum(r.get('처리상태')=='신청' for r in req):,}")
+    centered_metric(c, '수령 대기',f"{sum(r.get('처리상태') in ('승인','출고') for r in req):,}")
     balances=stock_totals(holdings,req)
-    d.metric('재고 품목',f'{sum(v!=0 for v in balances.values()):,}')
+    centered_metric(d, '재고 품목',f'{sum(v!=0 for v in balances.values()):,}')
     if is_master:
         _,changes=load('HIRA_Change')
         pending=sum(r.get('상태')=='대기' for r in changes)
