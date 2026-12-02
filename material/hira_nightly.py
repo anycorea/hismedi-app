@@ -4,6 +4,7 @@ HISMEDI_SPREADSHEET_ID. Never auto-approve changes.
 """
 from __future__ import annotations
 import json,os,re,time,uuid
+import tomllib
 from collections import defaultdict
 from datetime import datetime,timezone,timedelta
 import gspread
@@ -20,9 +21,26 @@ def read_rows(ws):
     return heads,[{h:str(r[i]).strip() if i<len(r) else '' for i,h in enumerate(heads) if h} for r in values[1:] if any(r)]
 
 def main():
-    credentials=json.loads(os.environ['HISMEDI_GCP_SERVICE_ACCOUNT_JSON'])
-    key=os.environ['HISMEDI_HIRA_SERVICE_KEY']
-    spreadsheet=os.environ['HISMEDI_SPREADSHEET_ID']
+    raw = os.environ['HISMEDI_GCP_SERVICE_ACCOUNT_JSON'].strip()
+
+    if not raw:
+        raise ValueError("Google service account secret is empty")
+
+    try:
+        credentials = json.loads(raw)
+        print("Google credentials: JSON format")
+    except json.JSONDecodeError:
+        config = tomllib.loads(raw)
+        credentials = config.get('gcp_service_account', config)
+        print("Google credentials: TOML format")
+
+    if not isinstance(credentials, dict) or not all(
+        credentials.get(k)
+        for k in ('client_email', 'private_key', 'token_uri')
+    ):
+        raise ValueError("Invalid Google service account credentials")
+    key=os.environ['HISMEDI_HIRA_SERVICE_KEY'].strip()
+    spreadsheet=os.environ['HISMEDI_SPREADSHEET_ID'].strip()
     gc=gspread.authorize(Credentials.from_service_account_info(credentials,scopes=['https://www.googleapis.com/auth/spreadsheets']))
     book=gc.open_by_key(spreadsheet)
     mh,master=read_rows(book.worksheet('Hospital_Master'))
