@@ -52,8 +52,24 @@ def official(code):
     from hira_sync_core import fetch_code
     return fetch_code(code, str(st.secrets['hira_api']['service_key']).strip())
 
-st.set_page_config(page_title='HISMEDI 치료재료대 조회', layout='centered')
-st.markdown('''<style>.block-container{max-width:780px;padding-top:3rem;padding-bottom:2rem;} [data-testid="stVerticalBlockBorderWrapper"]{overflow-wrap:anywhere;} @media(max-width:600px){.block-container{padding-left:1rem;padding-right:1rem;}}</style>''', unsafe_allow_html=True)
+def auto_view():
+    try:
+        headers = st.context.headers
+        ua = headers.get('User-Agent', '').lower()
+        if headers.get('Sec-CH-UA-Mobile', '') == '?1' or re.search(r'android|iphone|ipad|ipod|mobile|tablet', ua):
+            return '카드형'
+    except (AttributeError, RuntimeError, KeyError):
+        pass
+    return '표형'
+
+def reset_page():
+    st.session_state['page'] = 0
+
+st.set_page_config(page_title='HISMEDI 치료재료대 조회', layout='wide')
+choice = st.radio('보기 방식', ['자동', '표형', '카드형'], horizontal=True, key='view_mode', on_change=reset_page)
+mode = auto_view() if choice == '자동' else choice
+
+st.markdown('''<style>.block-container{max-width:''' + ('1450px' if mode == '표형' else '780px') + ''';padding-top:3rem;padding-bottom:2rem;} [data-testid="stVerticalBlockBorderWrapper"]{overflow-wrap:anywhere;} @media(max-width:600px){.block-container{padding-left:1rem;padding-right:1rem;}}</style>''', unsafe_allow_html=True)
 st.title('치료재료대 조회')
 try:
     df, text = load_catalog(str(CSV), CSV.stat().st_mtime_ns)
@@ -84,36 +100,56 @@ st.write(f'검색결과 **{len(hits):,}건**')
 if hits.empty:
     st.info('일치하는 품목이 없습니다. 검색어를 줄여 보세요.')
     st.stop()
-size=20
+def show_detail(i, r):
+    st.write('제조회사:',r.mnfEntpNm)
+    st.write('수입(판매)업소:',r.impEntpNm)
+    st.write('적용기간:',r.adtStaDd,'~',r.adtEndDd)
+    st.caption(r.source)
+    if st.button('공식 API 정보 확인',key=f'official_{i}'):
+        try:
+            with st.spinner('공식 정보 조회 중'):
+                records=official(r.mcatCd)
+            st.session_state['official']=(i,records,None)
+        except Exception as exc:
+            st.session_state['official']=(i,[],type(exc).__name__)
+    result=st.session_state.get('official')
+    if result and result[0]==i:
+        if result[2]: st.warning('공식 조회 실패: '+result[2]+' · 인증키 또는 연결 상태 확인')
+        elif not result[1]: st.info('공식 API 응답에 해당 코드가 없습니다.')
+        else:
+            st.caption('공식 API 반환 기록 (전체 변경이력 제공 여부는 API 범위에 따름)')
+            fields={'mcatCd':'코드','itmNm':'품명','nomNm':'규격','mxUnprc':'상한금액','payTpNm':'급여구분','adtStaDd':'시작일','adtEndDd':'종료일','mnfEntpNm':'제조회사'}
+            data=pd.DataFrame(result[1]); st.dataframe(data[[c for c in fields if c in data]].rename(columns=fields),hide_index=True,use_container_width=True)
+
+size=50 if mode == '표형' else 20
 last=(len(hits)-1)//size
 page=min(st.session_state.get('page',0),last)
 st.session_state['page']=page
-for i,r in hits.iloc[page*size:(page+1)*size].iterrows():
-    with st.container(border=True):
-        st.markdown('**'+str(r.itmNm).replace('\n',' ')+'**')
-        st.caption(f'{r.mcatCd} · {r.kind}')
-        st.write(f'상한금액: **{money(r.mxUnprc)}**')
-        st.text(f'규격: {r.nomNm}  /  단위: {r.unit}')
-        with st.expander('상세정보'):
-            st.write('제조회사:',r.mnfEntpNm)
-            st.write('수입(판매)업소:',r.impEntpNm)
-            st.write('적용기간:',r.adtStaDd,'~',r.adtEndDd)
-            st.caption(r.source)
-            if st.button('공식 API 정보 확인',key=f'official_{i}'):
-                try:
-                    with st.spinner('공식 정보 조회 중'):
-                        records=official(r.mcatCd)
-                    st.session_state['official']=(i,records,None)
-                except Exception as exc:
-                    st.session_state['official']=(i,[],type(exc).__name__)
-            result=st.session_state.get('official')
-            if result and result[0]==i:
-                if result[2]: st.warning('공식 조회 실패: '+result[2]+' · 인증키 또는 연결 상태 확인')
-                elif not result[1]: st.info('공식 API 응답에 해당 코드가 없습니다.')
-                else:
-                    st.caption('공식 API 반환 기록 (전체 변경이력 제공 여부는 API 범위에 따름)')
-                    fields={'mcatCd':'코드','itmNm':'품명','nomNm':'규격','mxUnprc':'상한금액','payTpNm':'급여구분','adtStaDd':'시작일','adtEndDd':'종료일','mnfEntpNm':'제조회사'}
-                    data=pd.DataFrame(result[1]); st.dataframe(data[[c for c in fields if c in data]].rename(columns=fields),hide_index=True,use_container_width=True)
+visible=hits.iloc[page*size:(page+1)*size]
+if mode == '표형':
+    labels={'mcatCd':'코드','itmNm':'품목명','nomNm':'규격','unit':'단위','kind':'급여구분','mxUnprc':'상한금액','mnfEntpNm':'제조회사','impEntpNm':'수입(판매)업소','adtStaDd':'적용시작일'}
+    table=visible[list(labels)].copy()
+    table['mxUnprc']=table['mxUnprc'].map(money)
+    st.dataframe(table.rename(columns=labels),hide_index=True,use_container_width=True,height=min(650, 38+35*len(table)))
+    options=list(visible.index)
+    def item_label(i):
+        r=visible.loc[i]
+        return f'{r.mcatCd} | {r.itmNm} | {r.nomNm}'
+    selected=st.selectbox('상세정보 및 공식 API 확인할 품목', [None]+options, format_func=lambda i: '품목 선택' if i is None else item_label(i), key=f'detail_{page}_{q}')
+    if selected is not None:
+        with st.container(border=True):
+            r=visible.loc[selected]
+            st.write(r.itmNm, r.mcatCd, money(r.mxUnprc))
+            show_detail(selected,r)
+else:
+    for i,r in visible.iterrows():
+        with st.container(border=True):
+            st.write(r.itmNm)
+            st.caption(f'{r.mcatCd} · {r.kind}')
+            st.write(f'상한금액: **{money(r.mxUnprc)}**')
+            st.write(f'규격: {r.nomNm}  /  단위: {r.unit}')
+            with st.expander('상세정보'):
+                show_detail(i,r)
 a,b,c=st.columns([1,1,1]);
 def move(delta):
     st.session_state['page']=max(0,min(last,page+delta))
