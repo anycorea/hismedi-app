@@ -78,33 +78,40 @@ def download_latest(folder):
         browser=p.chromium.launch(headless=True)
         page=browser.new_page(accept_downloads=True,locale='ko-KR')
         page.set_default_timeout(20000)
-        # Try public list, then actual list button on a known official detail page.
-        try:
-            page.goto(LIST,wait_until='domcontentloaded',timeout=45000)
-            if not page.get_by_text('재료대 파일',exact=False).count():raise ValueError('list not confirmed')
-        except Exception:
-            page.goto(KNOWN,wait_until='domcontentloaded',timeout=45000)
-            page.get_by_text('목록',exact=True).last.click()
-            page.wait_for_load_state('domcontentloaded')
-        candidates={}
-        for _ in range(8):
-            for a in page.locator('a').all():
-                title=a.inner_text().strip()
-                if '치료재료' not in title or not re.search(r'재료대\s*파일',title) or '일부개정' in title:continue
-                ds=dates(title)
-                if ds:candidates[title]=max(ds)
-            if candidates and any(d<=dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date() for d in candidates.values()):break
-            nxt=page.get_by_role('link',name=re.compile('다음 페이지|다음페이지|다음'))
-            if not nxt.count():break
-            nxt.first.click();page.wait_for_load_state('domcontentloaded')
-        if not candidates:raise RuntimeError('최신 마스터 게시물 자동 탐색 실패 (목록/검색 경로 확인 필요)')
+        # Reopen the official listing directly; never depend on a detail-page button.
+        diagnostics=Path('hira_validation');diagnostics.mkdir(exist_ok=True)
+        candidates=[]
         today=dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date()
-        valid={k:v for k,v in candidates.items() if v<=today}
-        if not valid:raise RuntimeError('현재 적용 가능한 마스터 게시물 없음')
-        title=max(valid,key=valid.get)
-        page.get_by_role('link',name=title,exact=True).first.click();page.wait_for_load_state('domcontentloaded')
-        if not allowed(page.url):raise RuntimeError('비공식 출처')
-        if '마스터파일' not in page.locator('body').inner_text():raise RuntimeError('마스터파일 분류 확인 실패')
+        try:
+            for route in ('/rc/dru/insadctr/bbsList.do','/rc/drug/insuadtcrtr/bbsList.do'):
+                url=ORIGIN+route+'?pgmid=HIRAA030069000400'
+                try:
+                    response=page.goto(url,wait_until='domcontentloaded',timeout=45000)
+                    print('Listing:', page.url, 'HTTP', response.status if response else None, flush=True)
+                    page.locator('body').wait_for()
+                    for i in range(8):
+                        links=page.locator('a').all()
+                        for link in links:
+                            title=' '.join(link.inner_text().split())
+                            if '치료재료' not in title or not re.search(r'재료대\s*파일',title) or '일부개정' in title:continue
+                            ds=dates(title)
+                            if ds and max(ds)<=today:candidates.append((max(ds),title))
+                        if candidates:break
+                        nxt=page.locator('a,button').filter(has_text=re.compile(r'^\s*'+str(i+2)+r'\s*$'))
+                        if not nxt.count():break
+                        nxt.first.click();page.wait_for_load_state('domcontentloaded');page.wait_for_timeout(600)
+                    if candidates:break
+                except Exception as exc:print('Listing attempt failed:',type(exc).__name__,str(exc)[:300],flush=True)
+            if not candidates:raise RuntimeError('공식 목록에서 적용 가능한 전체 마스터 게시물을 찾지 못했습니다. 진단 파일을 확인하세요.')
+            effective,title=max(candidates)
+            if effective<today.replace(day=1):raise RuntimeError(f'당월 전체 마스터 미확인: {effective}')
+            page.get_by_role('link',name=title,exact=True).first.click();page.wait_for_load_state('domcontentloaded')
+            if not allowed(page.url):raise RuntimeError('비공식 출처')
+            if '마스터파일' not in page.locator('body').inner_text():raise RuntimeError('마스터파일 분류 확인 실패')
+        except Exception:
+            (diagnostics/'page.txt').write_text(page.url+'\n'+page.locator('body').inner_text()[:20000],encoding='utf-8')
+            page.screenshot(path=str(diagnostics/'page.png'),full_page=True)
+            raise
         results=[]
         for category in ['급여','비급여','정액수가']:
             links=page.locator('a,button').filter(has_text=re.compile(r'파일\s*\('+category+r'\)'))
@@ -113,7 +120,7 @@ def download_latest(folder):
             download=event.value; name=Path(download.suggested_filename).name
             if not allowed(download.url) or Path(name).suffix.lower() not in ('.xls','.xlsx'):raise RuntimeError('공식 엑셀 다운로드 확인 실패')
             path=folder/name;download.save_as(path);results.append((path,name,category))
-        url=page.url;browser.close();return results,valid[title],url
+        url=page.url;browser.close();return results,effective,url
 
 def build(old, files, effective):
     old_dates=[d for s in old.source.unique() for d in dates(s)]
