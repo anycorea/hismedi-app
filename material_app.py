@@ -1165,7 +1165,7 @@ def render_requests(user, filter_item_id=None, department_code=None, task=None, 
     editable=['선택','출고수량'] if approval else ['선택']
     edited=st.data_editor(df,hide_index=True,use_container_width=True,height=620,row_height=32,num_rows='fixed',
         disabled=[c for c in df.columns if c not in editable],
-        column_config={**{k:st.column_config.TextColumn(k,width=w) for k,w in {'품명':240,'규격':150,'단위':55,'포장':65,'비고':160,'부서':85,'신청자':80,'신청일':100,'품목ID':85,'HIRA코드':105,'OCS코드':100,'구입처':140}.items()},
+        column_config={**{k:st.column_config.TextColumn(k,width=w) for k,w in {'품명':225,'신청대기':75,'규격':140,'단위':55,'포장':65,'비고':160,'부서':85,'신청자':80,'신청일':100,'품목ID':85,'HIRA코드':105,'OCS코드':100,'구입처':140}.items()},
           '선택':st.column_config.CheckboxColumn('선택',width=55),
           '신청수량':st.column_config.NumberColumn('신청수량',width=85,format='%d'),
           '출고수량':st.column_config.NumberColumn('출고수량',width=85,min_value=1,max_value=100000000,step=1,format='%d',required=True)},
@@ -1555,6 +1555,44 @@ def initialize_master_if_needed(users,headers):
     st.stop()
 
 
+def visible_request_history(user, item_id=None, department_code=None):
+    """Read-only history, limited to authorized departments."""
+    allowed=set(department_options(user).values())
+    _, rows=load_requests()
+    rows=[r for r in rows if r.get('부서코드') in allowed
+          and (item_id is None or r.get('병원품목ID')==item_id)
+          and (department_code is None or r.get('부서코드')==department_code)]
+    return sorted(rows,key=lambda r:(r.get('처리상태')=='신청',r.get('신청일','')),reverse=True)
+
+
+def request_history_table(rows, *, height=250):
+    if not rows:
+        st.caption('신청 내역이 없습니다.');return
+    _,items=catalog();lookup={r['병원품목ID']:r for r in items}
+    _,dd=departments();deps={r['부서코드']:r['부서명'] for r in dd}
+    _,ee=employees();names={r['사번']:r['이름'] for r in ee}
+    data=[]
+    for r in rows:
+        item=lookup.get(r.get('병원품목ID'),{})
+        data.append({'신청일':r.get('신청일','').replace('T',' ')[:16],
+                     '부서':deps.get(r.get('부서코드'),''),'신청자':names.get(r.get('신청자사번'),''),
+                     '품명':item.get('관리품명',''),'규격':item.get('관리규격',''),
+                     '신청수량':r.get('신청수량',''),'단위':r.get('신청단위',''),
+                     '출고수량':r.get('출고수량',''),'상태':{'신청':'신청대기','승인':'수령대기','출고':'수령대기'}.get(r.get('처리상태'),r.get('처리상태','')),
+                     '비고':r.get('비고','')})
+    st.dataframe(pd.DataFrame(data),hide_index=True,use_container_width=True,height=height)
+
+
+@st.dialog('신청 내역',width='large')
+def request_history_popup(user):
+    rows=visible_request_history(user)
+    mode=st.radio('조회 범위',['신청대기','수령대기','전체 이력'],horizontal=True,key='hm_history_filter')
+    if mode=='신청대기':rows=[r for r in rows if r.get('처리상태')=='신청']
+    elif mode=='수령대기':rows=[r for r in rows if r.get('처리상태') in ('승인','출고')]
+    st.caption(f'{len(rows):,}건 · 담당부서 기준')
+    request_history_table(rows,height=360)
+
+
 def render_workspace_header(user):
     """Compact summary in the same row as the title; no separate dashboard panel."""
     _, items = catalog()
@@ -1570,6 +1608,7 @@ def render_workspace_header(user):
         st.caption('병원 통합품목 · 신청/처리 · 재고')
     centered_metric(a, '전체 품목',f'{len(items):,}')
     centered_metric(b, '신청 대기',f"{sum(r.get('처리상태')=='신청' for r in req):,}")
+    history_clicked=b.button('신청내역 보기',key='hm_history_open',use_container_width=True)
     centered_metric(c, '수령 대기',f"{sum(r.get('처리상태') in ('승인','출고') for r in req):,}")
     balances=stock_totals(holdings,req)
     centered_metric(d, '재고 품목',f'{sum(v!=0 for v in balances.values()):,}')
@@ -1579,6 +1618,7 @@ def render_workspace_header(user):
         if pending:
             st.info(f'심평원 변경 승인대기 {pending}건 · 물품관리 → 심평원 변경검토에서 처리')
 
+    return history_clicked
 
 def unified_item_table(items, user, department_name):
     """Single shared selection grid for lookup, ordering, inventory and editing."""
@@ -1658,6 +1698,10 @@ def request_popup(user,item,dept):
     st.markdown('**'+escape(item.get('관리품명',''))+'**')
     st.write('규격: '+item.get('관리규격',''))
     st.caption('신청부서: '+dept)
+    prior=[r for r in visible_request_history(user,item['병원품목ID'],department_options(user).get(dept)) if r.get('처리상태') in ('신청','승인','출고')]
+    if prior:
+        st.warning(f'이 품목의 미완료 신청 {len(prior):,}건이 있습니다. 중복 신청 여부를 확인하세요.')
+        with st.expander('기존 신청 내역',expanded=True):request_history_table(prior,height=min(220,75+35*len(prior)))
     try:unit,base,factor=pack_details(item,strict=True)
     except ValueError as exc:st.error(str(exc));return
     a,b,c=st.columns(3);centered_metric(a,'신청단위',unit);centered_metric(b,'포장수량',f'{factor:,} {base}');centered_metric(c,'재고단위',base)
@@ -1725,7 +1769,7 @@ def new_item_popup():
 
 
 def render_workspace(user):
-    render_workspace_header(user)
+    history_clicked=render_workspace_header(user)
     notice=st.session_state.pop('hm_notice',None)
     if notice:st.toast(notice,icon='✅')
     master=user.get('권한','').upper()=='MASTER' and not st.session_state.get('preview_user')
@@ -1757,6 +1801,7 @@ def render_workspace(user):
         if st.session_state.get('hm_middle') not in mids:st.session_state['hm_middle']='전체'
         middle=d.selectbox('중분류',mids,key='hm_middle')
         only=e.checkbox('사용품목만',value=not master,key='hm_active')
+    if history_clicked:st.session_state['hm_change_view']=False
     if change:st.session_state['hm_change_view']=not st.session_state.get('hm_change_view',False)
     if hira or new:st.session_state['hm_change_view']=False
     if master and st.session_state.get('hm_change_view'):
@@ -1774,14 +1819,22 @@ def render_workspace(user):
         st.caption(f'전체 {len(items):,}품목 · 검색 결과 {len(pool):,}품목 · 왼쪽 행 선택 시 업무 팝업')
         fields={'관리품명':'품명','관리규격':'규격','관리단위':'단위','관리단위당수량':'포장','업체_단가':'단가','Hira_상한금액':'상한가','병원품목ID':'품목ID','Hira_코드':'HIRA코드','OCS_수가코드':'OCS코드','구입처명1':'구입처'}
         data=[]
+        pending=defaultdict(int)
+        if action=='신청':
+            for req in visible_request_history(user,department_code=deps.get(dept)):
+                if req.get('처리상태')=='신청':pending[req.get('병원품목ID')]+=1
         for r in pool:
-            rec={v:r.get(k,'') for k,v in fields.items()};rec['구입처']=' / '.join(dict.fromkeys(x for x in (r.get('구입처명1',''),r.get('구입처명2','')) if x));data.append(rec)
+            rec={v:r.get(k,'') for k,v in fields.items()};rec['구입처']=' / '.join(dict.fromkeys(x for x in (r.get('구입처명1',''),r.get('구입처명2','')) if x))
+            if action=='신청':rec['신청대기']=str(pending[r['병원품목ID']])+'건' if pending[r['병원품목ID']] else ''
+            data.append(rec)
+        display_columns=list(fields.values())
+        if action=='신청':display_columns.insert(1,'신청대기')
         fp=hashlib.sha256(str((identity,action,dept,scope,q,major,middle,only,st.session_state.get('hm_grid_epoch',0),[r['병원품목ID'] for r in pool])).encode()).hexdigest()[:16]
         reopen_slot=st.container()
-        ev=st.dataframe(pd.DataFrame(data,columns=list(fields.values())),hide_index=True,use_container_width=True,height=620,row_height=32,on_select='rerun',selection_mode='single-row',key='hm_main_grid_'+fp,column_config={k:st.column_config.TextColumn(k,width=w) for k,w in {'품명':240,'규격':150,'단위':55,'포장':65,'단가':80,'상한가':80,'품목ID':85,'HIRA코드':105,'OCS코드':100,'구입처':140}.items()})
+        ev=st.dataframe(pd.DataFrame(data,columns=display_columns),hide_index=True,use_container_width=True,height=620,row_height=32,on_select='rerun',selection_mode='single-row',key='hm_main_grid_'+fp,column_config={k:st.column_config.TextColumn(k,width=w) for k,w in {'품명':240,'규격':150,'단위':55,'포장':65,'단가':80,'상한가':80,'품목ID':85,'HIRA코드':105,'OCS코드':100,'구입처':140}.items()})
         sel=ev.selection.rows
         opened=False
-        if not (hira or new or change) and sel and sel[0]<len(pool):
+        if not (hira or new or change or history_clicked) and sel and sel[0]<len(pool):
             item=pool[sel[0]]; token=(fp,item['병원품목ID'])
             if st.session_state.get('hm_last_selection')!=token:
                 st.session_state['hm_last_selection']=token
@@ -1792,13 +1845,14 @@ def render_workspace(user):
                 elif action=='재고조사':stock_popup(user,item,dept)
         if not sel:st.session_state.pop('hm_last_selection',None)
         reopen= reopen_slot.button('선택 품목 다시 열기',key='hm_reopen',disabled=not bool(sel))
-        if sel and sel[0]<len(pool) and not (hira or new or change) and reopen and not opened:
+        if sel and sel[0]<len(pool) and not (hira or new or change or history_clicked) and reopen and not opened:
             item=pool[sel[0]]
             if action=='품목상세':detail_popup(item)
             elif dept=='전체':st.warning('업무부서를 선택하세요.')
             elif action=='신청':request_popup(user,item,dept)
             else:stock_popup(user,item,dept)
-    if master and hira:st.session_state.pop('hm_hira_results',None);hira_popup()
+    if history_clicked:request_history_popup(user)
+    elif master and hira:st.session_state.pop('hm_hira_results',None);hira_popup()
     elif master and new:new_item_popup()
 
 
