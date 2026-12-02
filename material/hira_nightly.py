@@ -41,8 +41,30 @@ def main():
         raise ValueError("Invalid Google service account credentials")
     key=os.environ['HISMEDI_HIRA_SERVICE_KEY'].strip()
     spreadsheet=os.environ['HISMEDI_SPREADSHEET_ID'].strip()
-    gc=gspread.authorize(Credentials.from_service_account_info(credentials,scopes=['https://www.googleapis.com/auth/spreadsheets']))
-    book=gc.open_by_key(spreadsheet)
+    print("Spreadsheet ID length:", len(spreadsheet))
+    print("Spreadsheet ID suffix:", spreadsheet[-6:])
+    print("Service account:", credentials['client_email'])
+
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', spreadsheet):
+        raise ValueError("Spreadsheet ID contains invalid characters")
+
+    gc = gspread.authorize(
+        Credentials.from_service_account_info(
+            credentials,
+            scopes=['https://www.googleapis.com/auth/spreadsheets']
+        )
+    )
+
+    try:
+        book = gc.open_by_key(spreadsheet)
+        print("Google Spreadsheet connection: SUCCESS")
+    except Exception as exc:
+        response = getattr(exc, 'response', None)
+        print("Google Spreadsheet connection: FAILED")
+        if response is not None:
+            print("HTTP status:", response.status_code)
+            print("Content-Type:", response.headers.get('Content-Type'))
+        raise RuntimeError("Google Spreadsheet connection failed") from None
     mh,master=read_rows(book.worksheet('Hospital_Master'))
     ch,changes=read_rows(book.worksheet('HIRA_Change'))
     if not all(k in ch for k in NEEDED):raise ValueError('HIRA_Change schema mismatch')
