@@ -803,7 +803,8 @@ def render_master_catalog(preselected=None, *, create_new=False):
         a,b,c=st.columns(3)
         name=a.text_input('관리품명 (OCS 품명) *',value=defaults.get('OCS_한글명') or defaults.get('관리품명',''),placeholder='OCS에 등록할 품명',help='심평원 공식 품명이 아닌 병원 OCS 품명을 입력하세요.')
         spec=b.text_input('관리규격 *',value=defaults.get('관리규격') or selected_hira.get('Hira_규격',''))
-        unit=c.text_input('관리단위 *',value=defaults.get('관리단위') or selected_hira.get('Hira_단위','EA'))
+        unit=c.text_input('관리단위 *',value=defaults.get('관리단위') or selected_hira.get('Hira_단위','EA'),placeholder='EA, BOX, PACK, SET, KIT, ROLL',help='EA: 낱개 / BOX: 상자 / PACK: 포장 / SET: 세트 / KIT: 키트 / ROLL: 롤')
+        st.caption('관리단위 예시: EA · BOX · PACK · SET · KIT · ROLL · BAG · CASE')
         factor=st.number_input('관리단위당 수량 *',min_value=1,max_value=100000000,
                                value=int(defaults.get('관리단위당수량') or 1),step=1,key='master_pack_factor',
                                help='예: 1 BOX에 20EA이면 20. 부서 재고 합계가 아닙니다.')
@@ -1109,7 +1110,7 @@ def render_request_new(user, preselected=None, selected_department=None):
             except (ValueError,PermissionError) as exc:st.error(str(exc))
 
 
-def render_requests(user, filter_item_id=None, department_code=None, task=None, allowed_item_ids=None):
+def render_requests(user, filter_item_id=None, department_code=None, task=None, allowed_item_ids=None, *, context="main", compact=False):
     st.subheader('물품 신청·처리 현황')
     _,rows=load_requests()
     _,items=catalog();by_id={r['병원품목ID']:r for r in items}
@@ -1138,7 +1139,7 @@ def render_requests(user, filter_item_id=None, department_code=None, task=None, 
     if not visible:
         st.info('처리할 내역이 없습니다.');return
     approval=is_master and task=='승인'
-    fingerprint=hashlib.sha256(str((user['사번'],is_master,task,department_code,status,[(r['신청ID'],r['처리상태'],r['신청수량'],r.get('출고수량','')) for r in visible])).encode()).hexdigest()[:18]
+    fingerprint=hashlib.sha256(str((context,user['사번'],is_master,task,department_code,status,[(r['신청ID'],r['처리상태'],r['신청수량'],r.get('출고수량','')) for r in visible])).encode()).hexdigest()[:18]
     select_key='hm_batch_all_'+fingerprint
     epoch_key='hm_batch_epoch_'+fingerprint
     def toggle_all():
@@ -1163,7 +1164,7 @@ def render_requests(user, filter_item_id=None, department_code=None, task=None, 
              'OCS코드':item.get('OCS_수가코드',''),'구입처':' / '.join(dict.fromkeys(x for x in (item.get('구입처명1',''),item.get('구입처명2','')) if x))})
     df=pd.DataFrame(output)
     editable=['선택','출고수량'] if approval else ['선택']
-    edited=st.data_editor(df,hide_index=True,use_container_width=True,height=620,row_height=32,num_rows='fixed',
+    edited=st.data_editor(df,hide_index=True,use_container_width=True,height=360 if compact else 620,row_height=32,num_rows='fixed',
         disabled=[c for c in df.columns if c not in editable],
         column_config={**{k:st.column_config.TextColumn(k,width=w) for k,w in {'품명':225,'신청대기':75,'규격':140,'단위':55,'포장':65,'비고':160,'부서':85,'신청자':80,'신청일':100,'품목ID':85,'HIRA코드':105,'OCS코드':100,'구입처':140}.items()},
           '선택':st.column_config.CheckboxColumn('선택',width=55),
@@ -1173,6 +1174,11 @@ def render_requests(user, filter_item_id=None, department_code=None, task=None, 
     picks=[visible[i] for i,flag in enumerate(edited['선택'].tolist()) if flag]
     shipped_by_id={r['신청ID']:edited.iloc[i]['출고수량'] for i,r in enumerate(visible)}
     if not picks:return
+    notes=[r for r in picks if safe_str(r.get('비고'))]
+    if notes:
+        st.markdown('**선택 품목의 신청 비고**')
+        for r in notes:
+            st.text(f"{dept_names.get(r['부서코드'],'')} · {by_id.get(r['병원품목ID'],{}).get('관리품명','')} : {r['비고']}")
     if is_master and all(r['처리상태']=='신청' for r in picks):
         approve=[r for r in picks if r['처리상태']=='신청']
         if len(approve)!=len(picks):
@@ -1198,14 +1204,14 @@ def render_requests(user, filter_item_id=None, department_code=None, task=None, 
                         ops.append({'range':f'{colref(hh.index(field)+1)}{latest["_row"]}',
                                     'values':[[safe_str(value)]]})
                 ws('Hospital_Request').batch_update(ops,value_input_option='RAW')
-                refresh();st.success(f'{len(approve)}건 승인 완료');st.rerun()
+                dialog_done(f'{len(approve)}건 승인 완료')
             except (ValueError,PermissionError) as exc:
                 st.error(f'처리 중단: {exc} · 상태를 다시 확인하세요.')
     elif all(r['처리상태'] in ('승인','출고') for r in picks):
         if any(r['부서코드'] not in depts and not is_master for r in picks):
             st.error('본인 담당 부서의 신청만 수령확인할 수 있습니다.');return
         st.caption(f'{len(picks)}건 선택 · 수령완료 처리 시 재고 자동 증가 (중복 합산 없음)')
-        receipt_check=st.checkbox('선택 품목의 실제 수령·수량을 확인했습니다.', key='receipt_batch_confirm')
+        receipt_check=st.checkbox('선택 품목의 실제 수령·수량을 확인했습니다.', key='receipt_batch_confirm_'+fingerprint)
         if st.button(f'{len(picks)}건 일괄 수령확인',type='primary',disabled=not receipt_check):
             try:
                 require_real_session_write()
@@ -1247,7 +1253,7 @@ def render_requests(user, filter_item_id=None, department_code=None, task=None, 
                     if '수령자' in hh:ops.append({'range':f'{colref(hh.index("수령자")+1)}{rec["_row"]}', 'values':[[principal['사번']]]})
                 # Google Sheets batch: requests change state once; inventory totals derive from that state.
                 ws('Hospital_Request').batch_update(ops,value_input_option='RAW')
-                refresh();st.success(f'{len(ids)}건 수령완료 · 재고 자동반영');st.rerun()
+                dialog_done(f'{len(ids)}건 수령완료 · 재고 자동반영')
             except (ValueError,PermissionError) as exc:st.error(f'수령 중단: {exc}')
     else:
         st.warning('서로 다른 처리상태를 함께 선택했습니다. 신청 또는 수령확인 건만 묶어 주세요.')
@@ -1577,20 +1583,41 @@ def request_history_table(rows, *, height=250):
         data.append({'신청일':r.get('신청일','').replace('T',' ')[:16],
                      '부서':deps.get(r.get('부서코드'),''),'신청자':names.get(r.get('신청자사번'),''),
                      '품명':item.get('관리품명',''),'규격':item.get('관리규격',''),
-                     '신청수량':r.get('신청수량',''),'단위':r.get('신청단위',''),
-                     '출고수량':r.get('출고수량',''),'상태':{'신청':'신청대기','승인':'수령대기','출고':'수령대기'}.get(r.get('처리상태'),r.get('처리상태','')),
-                     '비고':r.get('비고','')})
+                     '신청수량':r.get('신청수량',''),'단위':r.get('신청단위',''),'비고':r.get('비고',''),
+                     '출고수량':r.get('출고수량',''),'상태':{'신청':'신청대기','승인':'수령대기','출고':'수령대기'}.get(r.get('처리상태'),r.get('처리상태',''))})
     st.dataframe(pd.DataFrame(data),hide_index=True,use_container_width=True,height=height)
 
 
-@st.dialog('신청 내역',width='large')
-def request_history_popup(user):
-    rows=visible_request_history(user)
-    mode=st.radio('조회 범위',['신청대기','수령대기','전체 이력'],horizontal=True,key='hm_history_filter')
-    if mode=='신청대기':rows=[r for r in rows if r.get('처리상태')=='신청']
-    elif mode=='수령대기':rows=[r for r in rows if r.get('처리상태') in ('승인','출고')]
-    st.caption(f'{len(rows):,}건 · 담당부서 기준')
-    request_history_table(rows,height=360)
+@st.dialog('신청·처리 관리',width='large')
+def request_history_popup(user, current_dept=None):
+    master=user.get('권한','').upper()=='MASTER' and not st.session_state.get('preview_user')
+    deps=department_options(user)
+    if not deps:st.warning('담당부서가 없습니다.');return
+    options=['전체']+list(deps) if len(deps)>1 or master else list(deps)
+    a,b=st.columns([1,3],vertical_alignment='bottom')
+    dept=a.selectbox('업무부서',options,index=options.index(current_dept) if current_dept in options else 0,key='hm_history_dept_'+user['사번'])
+    modes=['신청내역','신규 신청','승인하기','수령확인','전체 이력'] if master else ['신청내역','신규 신청','수령확인','전체 이력']
+    mode=b.radio('업무 선택',modes,horizontal=True,key='hm_history_mode_'+user['사번'])
+    code=deps.get(dept)
+    rows=visible_request_history(user,department_code=code)
+    x,y=st.columns(2)
+    centered_metric(x,'신청대기',f"{sum(r.get('처리상태')=='신청' for r in rows):,}")
+    centered_metric(y,'수령대기',f"{sum(r.get('처리상태') in ('승인','출고') for r in rows):,}")
+    if mode=='신규 신청':
+        if not code:st.info('신청할 부서를 선택하세요.');return
+        _,items=catalog()
+        q=st.text_input('품목검색',placeholder='품명 · 규격 · 코드 · 구입처',key='hm_history_new_query')
+        found=search_items(items,q,only_active=True,limit=100000)
+        if not found:st.info('검색된 품목이 없습니다.');return
+        lookup={r['병원품목ID']:r for r in found}
+        iid=st.selectbox('신청 품목',list(lookup),format_func=lambda k:item_label(lookup[k]),index=None,placeholder='품목 선택',key='hm_history_new_item')
+        if iid:render_request_popup_body(user,lookup[iid],dept,context='history')
+    elif mode in ('승인하기','수령확인'):
+        render_requests(user,department_code=code,task='승인' if mode=='승인하기' else '수령확인',context='history',compact=True)
+    else:
+        if mode=='신청내역':rows=[r for r in rows if r.get('처리상태') in ('신청','승인','출고')]
+        st.caption(f'{len(rows):,}건 · 비고 및 출고수량 확인')
+        request_history_table(rows,height=360)
 
 
 def render_workspace_header(user):
@@ -1608,7 +1635,6 @@ def render_workspace_header(user):
         st.caption('병원 통합품목 · 신청/처리 · 재고')
     centered_metric(a, '전체 품목',f'{len(items):,}')
     centered_metric(b, '신청 대기',f"{sum(r.get('처리상태')=='신청' for r in req):,}")
-    history_clicked=b.button('신청내역 보기',key='hm_history_open',use_container_width=True)
     centered_metric(c, '수령 대기',f"{sum(r.get('처리상태') in ('승인','출고') for r in req):,}")
     balances=stock_totals(holdings,req)
     centered_metric(d, '재고 품목',f'{sum(v!=0 for v in balances.values()):,}')
@@ -1618,7 +1644,6 @@ def render_workspace_header(user):
         if pending:
             st.info(f'심평원 변경 승인대기 {pending}건 · 물품관리 → 심평원 변경검토에서 처리')
 
-    return history_clicked
 
 def unified_item_table(items, user, department_name):
     """Single shared selection grid for lookup, ordering, inventory and editing."""
@@ -1673,19 +1698,20 @@ def unified_item_table(items, user, department_name):
 
 def render_sidebar_hira():
     st.divider()
-    st.markdown('**심평원 자동 점검현황**')
+    st.markdown('<div style="text-align:center;font-weight:700">심평원 자동 점검현황</div>',unsafe_allow_html=True)
     try:
         _, logs=load('HIRA_Check_Log')
         if not logs:
             st.caption('점검 기록 없음');return
         r=logs[-1]; stamp=r.get('종료일시') or r.get('시작일시','')
-        st.markdown('<div style="color:#c62828;font-weight:700;font-size:13px">'+escape(stamp.replace('T',' ')[:19])+'</div>',unsafe_allow_html=True)
+        st.markdown('<div style="color:#c62828;font-weight:700;font-size:13px;text-align:center">'+escape(stamp.replace('T',' ')[:19])+'</div>',unsafe_allow_html=True)
         a,b=st.columns(2);centered_metric(a,'신규 변경',r.get('신규승인대기') or '0');centered_metric(b,'확인 필요',r.get('확인필요') or '0')
         a,b=st.columns(2);centered_metric(a,'점검 코드',f"{r.get('점검코드') or '0'}/{r.get('대상코드') or '0'}");centered_metric(b,'조회 오류',r.get('조회오류') or '0')
         try:
             stale=(datetime.now(KST)-datetime.fromisoformat(stamp)).total_seconds()>26*3600
         except (ValueError,TypeError):stale=True
-        st.caption(('점검 기록 확인 필요 · ' if stale else '')+(r.get('상태') or '상태 미상'))
+        if stale:
+            st.warning('자동점검 기록이 26시간 이상 경과했거나 일시를 확인할 수 없습니다.')
     except Exception:st.caption('자동점검 기록을 불러오지 못했습니다.')
 
 
@@ -1695,6 +1721,9 @@ def dialog_done(message):
 
 @st.dialog('물품 신청',width='large')
 def request_popup(user,item,dept):
+    render_request_popup_body(user,item,dept)
+
+def render_request_popup_body(user,item,dept,*,context='main'):
     st.markdown('**'+escape(item.get('관리품명',''))+'**')
     st.write('규격: '+item.get('관리규격',''))
     st.caption('신청부서: '+dept)
@@ -1706,8 +1735,8 @@ def request_popup(user,item,dept):
     except ValueError as exc:st.error(str(exc));return
     a,b,c=st.columns(3);centered_metric(a,'신청단위',unit);centered_metric(b,'포장수량',f'{factor:,} {base}');centered_metric(c,'재고단위',base)
     a,b=st.columns([1,3])
-    qty=int(a.number_input(f'신청수량 ({unit})',min_value=1,max_value=100000000,step=1,value=1,key='hm_popup_qty_'+item['병원품목ID']))
-    memo=b.text_input('비고 (선택)',placeholder='긴급 요청, 사용 목적, 전달사항 등',max_chars=500,key='hm_popup_memo_'+item['병원품목ID'])
+    qty=int(a.number_input(f'신청수량 ({unit})',min_value=1,max_value=100000000,step=1,value=1,key='hm_popup_qty_'+context+'_'+dept+'_'+item['병원품목ID']))
+    memo=b.text_input('비고 (선택)',placeholder='긴급 요청, 사용 목적, 전달사항 등',max_chars=500,key='hm_popup_memo_'+context+'_'+dept+'_'+item['병원품목ID'])
     st.caption(f'{qty:,} {unit} = {qty*factor:,} {base}')
     if st.button('신청 확정',type='primary',disabled=bool(st.session_state.get('preview_user')),use_container_width=True):
         try:
@@ -1769,7 +1798,8 @@ def new_item_popup():
 
 
 def render_workspace(user):
-    history_clicked=render_workspace_header(user)
+    render_workspace_header(user)
+    history_clicked=False
     notice=st.session_state.pop('hm_notice',None)
     if notice:st.toast(notice,icon='✅')
     master=user.get('권한','').upper()=='MASTER' and not st.session_state.get('preview_user')
@@ -1781,13 +1811,15 @@ def render_workspace(user):
         st.session_state['hm_workspace_identity']=identity
     actions=['품목상세','신청','승인','재고조사'] if master else ['신청','수령확인','재고조사']
     with st.container(key='hm_toolbar'):
-        a,b,c=st.columns([4.2,2.8,3.0] if master else [4,3,1],vertical_alignment='bottom',gap='small')
+        a,b,c=st.columns([4.2,2.8,4.4] if master else [4,3,2],vertical_alignment='bottom',gap='small')
         action=a.radio('업무 선택',actions,horizontal=True,label_visibility='collapsed',key='hm_action')
         scope=b.radio('품목 범위',['전체 품목','담당부서 사용품목'] if master else ['담당부서 사용품목','전체 품목'],horizontal=True,label_visibility='collapsed',key='hm_scope')
         hira=change=new=False
         if master:
             with c:
-                x,y,z=st.columns([1,1.35,.85],gap='small');hira=x.button('심평원 조회',use_container_width=True);change=y.button('변경 검토',use_container_width=True);new=z.button('＋ 신규등록',type='primary',use_container_width=True)
+                x,y,z,w=st.columns([1.3,1,1,1.15],gap='small');history_clicked=x.button('신청·처리 관리',key='hm_history_open',use_container_width=True);hira=y.button('심평원 조회',use_container_width=True);change=z.button('변경 검토',use_container_width=True);new=w.button('＋ 신규등록',type='primary',use_container_width=True)
+        else:
+            history_clicked=c.button('신청·처리 관리',key='hm_history_open',use_container_width=True)
         a,b,c,d,e=st.columns([1.3,3,1.2,1.3,1],vertical_alignment='bottom',gap='small')
         names=(['전체'] if master else [])+list(deps)
         default='전체' if master else user.get('소속부서','')
@@ -1851,7 +1883,7 @@ def render_workspace(user):
             elif dept=='전체':st.warning('업무부서를 선택하세요.')
             elif action=='신청':request_popup(user,item,dept)
             else:stock_popup(user,item,dept)
-    if history_clicked:request_history_popup(user)
+    if history_clicked:request_history_popup(user,dept)
     elif master and hira:st.session_state.pop('hm_hira_results',None);hira_popup()
     elif master and new:new_item_popup()
 
@@ -1990,16 +2022,20 @@ def main():
         st.caption(f"{user['이름']} · {user['소속부서']} · {user['권한']}")
         if is_preview:st.warning(f"USER 미리보기: {display_user['이름']} (저장 기능 차단됨)")
         if st.session_state.get('nav') not in menu:st.session_state.nav=menu[0]
-        for i,label in enumerate(menu):
+        def nav_button(label):
             key='hm_nav_selected_' if st.session_state.nav==label else 'hm_nav_normal_'
-            with st.container(key=key+str(i)):
-                if st.button(label,key='left_menu_'+str(i),use_container_width=True):st.session_state.nav=label;st.rerun()
+            with st.container(key=key+label):
+                if st.button(label,key='left_menu_'+label,use_container_width=True):
+                    st.session_state.nav=label;st.rerun()
+        for label in menu:
+            if label!='내 정보':nav_button(label)
+        with st.container(key='hm_nav_normal_sync'):
+            if st.button('데이터 동기화',use_container_width=True):refresh();st.rerun()
         st.divider()
-        if st.button('🔄 데이터 동기화',use_container_width=True):refresh();st.rerun()
-        if st.button('로그아웃',use_container_width=True):
-            st.session_state.clear();st.rerun()
-        if real_master and not is_preview:
-            render_sidebar_hira()
+        nav_button('내 정보')
+        with st.container(key='hm_nav_normal_logout'):
+            if st.button('로그아웃',use_container_width=True):
+                st.session_state.clear();st.rerun()
         if real_master:
             st.divider();st.markdown('**USER 화면 미리보기**')
             if is_preview and st.button('MASTER 화면 복귀'):
@@ -2008,6 +2044,8 @@ def main():
                 pick=st.selectbox('테스트 대상',list(preview_options),format_func=lambda k:preview_options[k]['이름'])
                 if st.button('USER 화면 보기'):
                     st.session_state.preview_user=pick;st.session_state.pop('cart',None);st.session_state.pop('hm_workspace_identity',None);st.session_state.nav=menu[0];st.rerun()
+        if real_master and not is_preview:
+            render_sidebar_hira()
     choice=st.session_state.nav
     try:
         if choice=='물품관리':render_workspace(display_user)
