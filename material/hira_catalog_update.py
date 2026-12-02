@@ -139,6 +139,30 @@ def unpack_master(zip_path, folder, effective):
     if {r[2] for r in result}!={'급여','비급여','정액수가'}:raise ValueError('급여/비급여/정액수가 원본 누락')
     return result
 
+def ssv_payload(fields, values):
+    rs,us='\x1e','\x1f'
+    menu='menuId menuNm urlDtlAddr sysCd scnId locToDown hiSysCd bPopupYn seAdtYn formId winId params'.split()
+    return rs.join(['SSV:utf-8','Dataset:dsParam', '_RowType_'+us+us.join(f'{k}:STRING(256)' for k in fields),us.join(['N',*[values.get(k,'') for k in fields]]),'Dataset:gdsCurrentMenu','_RowType_'+us+us.join(f'{k}:STRING(256)' for k in menu),'','']).encode('utf-8')
+
+def probe_listing(context, today):
+    fields='brdTyBltNo bltNo totCnt currentPage recordCountPerPage firstIndex lastIndex bbsId cbSearchCnd edSearchWrd nttId atchFileId codeId catType01Val catType02Val catType03Val'.split()
+    values={'currentPage':'1','recordCountPerPage':'20','firstIndex':'0','lastIndex':'20','bbsId':BOARD,'cbSearchCnd':'all'}
+    response=context.request.post('https://biz.hira.or.kr/qya/bbs/selectComBbsList.ndo',data=ssv_payload(fields,values),headers={'Content-Type':'text/xml','Accept':'application/xml, text/xml, */*','Referer':PORTAL,'Origin':'https://biz.hira.or.kr','X-Requested-With':'XMLHttpRequest'},timeout=30000,max_redirects=0)
+    print('직접 목록 HTTP:',response.status,flush=True)
+    if response.status!=200:raise RuntimeError('직접 목록 요청 실패')
+    rows=parse_listing(response.body().decode('utf-8-sig'))
+    effective,row=select_master(rows,today)
+    print('직접 목록 성공:',len(rows),'건 /',row['nttId'],row['nttSj'],flush=True)
+    return effective,row
+
+def wait_visible(page,text,timeout=30000):
+    import time
+    end=time.monotonic()+timeout/1000
+    while time.monotonic()<end:
+        try:return visible_text(page,text)
+        except RuntimeError:page.wait_for_timeout(500)
+    raise RuntimeError(f'화면 항목 확인 실패: {text}')
+
 def download_latest(folder):
     from playwright.sync_api import sync_playwright
     diagnostics=Path('hira_validation');diagnostics.mkdir(exist_ok=True)
@@ -148,23 +172,34 @@ def download_latest(folder):
         page=browser.new_page(accept_downloads=True,locale='ko-KR',viewport={'width':1600,'height':1100})
         page.set_default_timeout(25000)
         try:
+            # Establish a fresh public browsing session; never replay captured cookies.
+            home=page.goto('https://biz.hira.or.kr/index.do',wait_until='domcontentloaded',timeout=60000)
+            print('업무포털 홈 HTTP:',home.status if home else None,flush=True)
             response=page.goto(PORTAL,wait_until='domcontentloaded',timeout=60000)
+            print('팝업 HTTP:',response.status if response else None,flush=True)
             if not response or response.status>=400:raise RuntimeError('업무포털 초기 접속 실패')
-            page.get_by_text('치료재료목록파일',exact=True).first.wait_for(timeout=60000)
+            try:
+                effective,row=probe_listing(page.context,today)
+            except Exception as exc:
+                print('직접 목록 미확인:',type(exc).__name__,flush=True)
+                effective=row=None
+            # UI navigation is still required for the normal DEXT5 download.
+            menu=wait_visible(page,'치료재료목록파일',60000)
             with page.expect_response(lambda r: '/qya/bbs/selectComBbsList.ndo' in r.url and r.request.method=='POST',timeout=60000) as event:
-                visible_text(page,'치료재료목록파일').click()
+                menu.click()
             res=event.value
             if res.status!=200:raise RuntimeError(f'목록 HTTP {res.status}')
-            rows=parse_listing(res.body().decode('utf-8-sig'))
-            effective,row=select_master(rows,today)
+            ui_effective,ui_row=select_master(parse_listing(res.body().decode('utf-8-sig')),today)
+            if row is not None and (ui_effective,ui_row['nttId'])!=(effective,row['nttId']):raise RuntimeError('직접 조회와 화면 조회 게시물 불일치')
+            effective,row=ui_effective,ui_row
             title=row['nttSj']; print('선택 게시물:',row['nttId'],title,'수정:',row['lastUpdusrPnttm'],flush=True)
             (diagnostics/'selected.json').write_text(json.dumps({k:row[k] for k in ('nttId','nttSj','lastUpdusrPnttm','atchFileId')},ensure_ascii=False),encoding='utf-8')
             # Use the normal portal UI so the server's download parameters are generated afresh.
-            page.get_by_text(title,exact=True).first.wait_for(timeout=30000)
+            target=wait_visible(page,title,30000)
             with page.expect_response(lambda r: '/qya/bbs/selectComBbsDetail.ndo' in r.url and r.request.method=='POST',timeout=30000) as detail:
-                visible_text(page,title).dblclick()
+                target.dblclick()
             if detail.value.status!=200:raise RuntimeError('게시물 상세 HTTP 오류')
-            page.get_by_text('다운로드',exact=True).first.wait_for(timeout=40000)
+            wait_visible(page,'다운로드',40000)
             # Select the attachment grid header checkbox, scoped to the grid when possible.
             header=None
             for frame in page.frames:
@@ -190,6 +225,7 @@ def download_latest(folder):
             try:page.screenshot(path=str(diagnostics/'portal.png'),full_page=True,timeout=10000)
             except Exception:pass
             print('실패 단계: 업무포털 목록/상세/다운로드. portal.png 확인',flush=True)
+            print('현재 페이지 제목:',page.title(), '프레임 수:',len(page.frames),flush=True)
             raise
         finally:browser.close()
 
