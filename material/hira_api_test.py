@@ -230,6 +230,7 @@ def review_book():
     cred=Credentials.from_service_account_info(dict(st.secrets['gcp_service_account']),scopes=['https://www.googleapis.com/auth/spreadsheets'])
     return gspread.authorize(cred).open_by_key(str(st.secrets['treatments']['spreadsheet_id']).strip())
 
+@st.cache_data(ttl=35, show_spinner=False)
 def review_rows(name, optional=False):
     from gspread.exceptions import WorksheetNotFound
     try:
@@ -242,10 +243,11 @@ def review_rows(name, optional=False):
 
 def review_metric(col,label,value):
     from html import escape
-    col.markdown(f'<div style="text-align:center;padding:5px 0"><div style="font-size:.85rem">{escape(label)}</div><div style="font-size:1.5rem;font-weight:700">{escape(str(value))}</div></div>',unsafe_allow_html=True)
+    col.markdown(f'<div style="text-align:center;padding:0"><div style="font-size:.85rem">{escape(label)}</div><div style="font-size:1.3rem;font-weight:700">{escape(str(value))}</div></div>',unsafe_allow_html=True)
 
 def ocs_complete(target,operator):
     from gspread.exceptions import WorksheetNotFound
+    review_rows.clear()
     if not operator.strip(): raise ValueError('처리자 이름을 입력하세요.')
     current=next((r for r in review_rows('HIRA_Change') if r.get('변경ID')==target.get('변경ID')),None)
     keys=('병원품목ID','Hira_코드','기존값','신규값','적용일자','변경항목','상태')
@@ -273,8 +275,9 @@ def ocs_complete(target,operator):
     elif sheet.row_values(1)!=OCS_HEADERS: raise ValueError('OCS 처리이력 시트 구조 오류')
     if current['변경ID'] not in sheet.col_values(1):
         sheet.append_row([current['변경ID'],datetime.now(KST).isoformat(timespec='seconds'),operator.strip(),*[current.get(k,'') for k in OCS_HEADERS[3:]]],value_input_option='RAW')
+    review_rows.clear()
 
-def render_review(history=False):
+def render_review():
     # Deployment gate: enable only after restricting Streamlit viewer access.
     if st.secrets.get('review',{}).get('enabled',False) is not True:
         st.info('심사팀 전용 접근 설정 후 변경관리 기능을 활성화하세요.')
@@ -284,7 +287,7 @@ def render_review(history=False):
         changes=review_rows('HIRA_Change')
         master={r['병원품목ID']:r for r in review_rows('Hospital_Master') if r.get('병원품목ID')}
         completed={r['변경ID']:r for r in review_rows('HIRA_OCS_Log',True) if r.get('변경ID')}
-        details=review_rows('HIRA_Check_Detail',True) if not history else []
+        details=review_rows('HIRA_Check_Detail',True)
     except Exception:
         st.error('병원 자료 연결 실패. Streamlit Secrets 및 시트 공유 권한을 확인하세요.')
         return
@@ -292,16 +295,6 @@ def render_review(history=False):
         m=master.get(r.get('병원품목ID'),{})
         return {'품명':m.get('관리품명',''), '규격':m.get('관리규격',''),'수가코드':m.get('OCS_수가코드',''),'표준코드':m.get('OCS_표준코드',''),'심평원 코드':r.get('Hira_코드',''),'기존 상한가':money(r.get('기존값','')),'변경 상한가':money(r.get('신규값','')),'적용일':r.get('적용일자',''),'병원 DB 상태':r.get('상태','')}
     changes=[r for r in changes if r.get('변경항목')=='Hira_상한금액']
-    if history:
-        by_id={r.get('변경ID'):r for r in changes}
-        rows=[]
-        for cid,rec in sorted(completed.items(),key=lambda x:x[1].get('처리일시',''),reverse=True):
-            rows.append({**view({**rec,'상태':by_id.get(cid,{}).get('상태','미확인')}),'처리자(입력)':rec.get('처리자',''),'처리일시':rec.get('처리일시','')})
-        st.subheader('OCS 처리이력')
-        if rows: st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
-        else: st.info('OCS 수정완료 기록이 없습니다.')
-        return
-    st.subheader('상한가 변경관리')
     if logs:
         last=logs[-1]
         for col,(label,value) in zip(st.columns(4),[('점검 코드',f"{last.get('점검코드') or '—'} / {last.get('대상코드') or '—'}"),('신규 변경',last.get('신규승인대기') or '—'),('확인 필요',last.get('확인필요') or '—'),('조회 오류',last.get('조회오류') or '—')]): review_metric(col,label,value)
@@ -309,35 +302,43 @@ def render_review(history=False):
         st.caption('최근 점검: '+stamp.replace('T',' ')[:19])
         try: fresh=0 <= (datetime.now(KST)-datetime.fromisoformat(stamp)).total_seconds() <= 26*3600
         except (TypeError,ValueError): fresh=False
-        if not fresh or last.get('상태')!='완료': st.warning('자동점검 상태: '+last.get('상태','미확인')+(' · 최신 기록 확인 필요' if not fresh else ''))
-        else: st.success('최근 자동점검 정상 완료')
+        if not fresh or last.get('상태') not in ('완료','확인필요'): st.warning('자동점검 상태: '+last.get('상태','미확인')+(' · 최신 기록 확인 필요' if not fresh else ''))
+        elif last.get('상태')=='확인필요': st.caption('자동점검 완료 · 확인 필요 품목은 아래 변경관리에서 확인하세요.')
+        else: st.caption('자동점검 정상 완료')
     else: st.info('자동점검 기록이 없습니다.')
     pending=[r for r in changes if r.get('상태') in ('대기','승인') and r.get('변경ID') not in completed]
-    st.markdown(f'#### OCS 미처리 {len(pending):,}건')
-    if pending:
-        # Explicit selection; no automatic writes from row clicks.
-        event=st.dataframe(pd.DataFrame([view(r) for r in pending]),hide_index=True,use_container_width=True,on_select='rerun',selection_mode='single-row',key='ocs_pending_'+__import__('hashlib').sha256('|'.join(r['변경ID'] for r in pending).encode()).hexdigest()[:16])
-        if event.selection.rows:
-            r=pending[event.selection.rows[0]]
-            with st.form('ocs_done_'+r['변경ID']):
-                st.caption('OCS에서 직접 수정한 뒤에만 완료를 기록하세요. 병원 관리 DB는 수정되지 않습니다.')
-                operator=st.text_input('처리자 이름 (본인 입력)')
-                confirm=st.checkbox('OCS의 품목·규격·상한가·적용일을 확인하고 수정했습니다.')
-                if st.form_submit_button('OCS 수정완료 기록',type='primary'):
-                    if not confirm: st.warning('실제 OCS 수정 확인이 필요합니다.')
-                    else:
-                        try: ocs_complete(r,operator)
-                        except ValueError as exc: st.error(str(exc))
-                        except Exception: st.error('처리 기록 저장 또는 공식정보 조회 실패. 다시 확인하세요.')
-                        else: st.rerun()
-    else: st.info('OCS 미처리 변경 내역이 없습니다.')
-    st.markdown('#### 확인 필요 품목')
-    relevant=[r for r in details if logs and r.get('실행ID')==logs[-1].get('실행ID')]
-    if relevant:
-        st.dataframe(pd.DataFrame([{'품명':master.get(r.get('병원품목ID'),{}).get('관리품명',''),'규격':master.get(r.get('병원품목ID'),{}).get('관리규격',''),'심평원 코드':r.get('Hira_코드',''),'구분':r.get('구분',''),'사유':r.get('사유','')} for r in relevant]),hide_index=True,use_container_width=True)
-    elif logs and (logs[-1].get('확인필요','0') not in ('','0') or logs[-1].get('조회오류','0') not in ('','0')): st.info('이전 점검의 상세 사유는 저장되지 않았습니다. 다음 자동점검 후 표시됩니다.')
-    else: st.caption('확인 필요 상세 기록 없음')
-    st.caption('OCS 수정완료와 material의 병원 DB 승인은 별도입니다. 동일 변경ID는 OCS 미처리 목록에서 제외됩니다.')
+    with st.expander(f'상한가 변경관리 · OCS 미처리 {len(pending):,}건', expanded=False):
+        if pending:
+            # Explicit selection; no automatic writes from row clicks.
+            event=st.dataframe(pd.DataFrame([view(r) for r in pending]),hide_index=True,use_container_width=True,on_select='rerun',selection_mode='single-row',key='ocs_pending_'+__import__('hashlib').sha256('|'.join(r['변경ID'] for r in pending).encode()).hexdigest()[:16])
+            if event.selection.rows:
+                r=pending[event.selection.rows[0]]
+                with st.form('ocs_done_'+r['변경ID']):
+                    st.caption('OCS에서 직접 수정한 뒤에만 완료를 기록하세요. 병원 관리 DB는 수정되지 않습니다.')
+                    operator=st.text_input('처리자 이름 (본인 입력)')
+                    confirm=st.checkbox('OCS의 품목·규격·상한가·적용일을 확인하고 수정했습니다.')
+                    if st.form_submit_button('OCS 수정완료 기록',type='primary'):
+                        if not confirm: st.warning('실제 OCS 수정 확인이 필요합니다.')
+                        else:
+                            try: ocs_complete(r,operator)
+                            except ValueError as exc: st.error(str(exc))
+                            except Exception: st.error('처리 기록 저장 또는 공식정보 조회 실패. 다시 확인하세요.')
+                            else: st.rerun()
+        else: st.caption('OCS 미처리 변경 내역이 없습니다.')
+        st.markdown('**확인 필요 품목**')
+        relevant=[r for r in details if logs and r.get('실행ID')==logs[-1].get('실행ID')]
+        if relevant:
+            st.dataframe(pd.DataFrame([{'품명':master.get(r.get('병원품목ID'),{}).get('관리품명',''),'규격':master.get(r.get('병원품목ID'),{}).get('관리규격',''),'심평원 코드':r.get('Hira_코드',''),'구분':r.get('구분',''),'사유':r.get('사유','')} for r in relevant]),hide_index=True,use_container_width=True)
+        elif logs and (logs[-1].get('확인필요','0') not in ('','0') or logs[-1].get('조회오류','0') not in ('','0')): st.info('이전 점검의 상세 사유는 저장되지 않았습니다. 다음 자동점검 후 표시됩니다.')
+        else: st.caption('확인 필요 상세 기록 없음')
+        st.caption('OCS 수정완료와 material의 병원 DB 승인은 별도입니다. 동일 변경ID는 OCS 미처리 목록에서 제외됩니다.')
+    with st.expander(f'OCS 처리이력 · {len(completed):,}건', expanded=False):
+        by_id={r.get('변경ID'):r for r in changes}
+        rows=[]
+        for cid,rec in sorted(completed.items(),key=lambda x:x[1].get('처리일시',''),reverse=True):
+            rows.append({**view({**rec,'상태':by_id.get(cid,{}).get('상태','미확인')}),'처리자(입력)':rec.get('처리자',''),'처리일시':rec.get('처리일시','')})
+        if rows: st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
+        else: st.info('OCS 수정완료 기록이 없습니다.')
 
 st.set_page_config(page_title='HISMEDI 치료재료대 조회', layout='wide')
 try:
@@ -365,10 +366,6 @@ st.markdown("""<style>
     }
 }
 </style>""", unsafe_allow_html=True)
-nav = st.radio('업무 선택',['상한가 변경관리','치료재료 조회','처리이력'],horizontal=True,label_visibility='collapsed',key='hira_review_nav')
-if nav != '치료재료 조회':
-    render_review(history=nav=='처리이력')
-    st.stop()
 heading, controls = st.columns([3, 2], vertical_alignment='center')
 with heading:
     st.markdown('## 치료재료대 조회')
@@ -397,6 +394,7 @@ if go and not clear:
     st.session_state['page']=0
     st.session_state.pop('official',None)
     st.session_state['selection_epoch']=st.session_state.get('selection_epoch',0)+1
+render_review()
 q=st.session_state.get('query','')
 if not q:
     st.info('검색어를 입력하세요. 예: 카테터 5FR')
@@ -463,18 +461,16 @@ last=(len(hits)-1)//size
 page=min(st.session_state.get('page',0),last)
 st.session_state['page']=page
 visible=hits.iloc[page*size:(page+1)*size]
-labels={'mcatCd':'코드','itmNm':'품목명','nomNm':'규격','unit':'단위','kind':'급여구분','mxUnprc':'상한가','adtStaDd':'적용시작일',**EXTRA,'mnfEntpNm':'제조회사','impEntpNm':'수입(판매)업소'}
+labels={'mcatCd':'코드','itmNm':'품목명','nomNm':'규격','unit':'단위','kind':'급여구분','mxUnprc':'상한가','adtStaDd':'적용시작일','mnfEntpNm':'제조회사','impEntpNm':'수입(판매)업소'}
 if mode=='표형':
     table=visible[list(labels)].copy()
     table['mxUnprc']=table['mxUnprc'].map(money)
-    for col in EXTRA:
-        table[col]=table[col].replace('', '—')
     table=table.rename(columns=labels)
-    widths=[82,250,65,45,90,85,94,38,38,38,38,76,130,115]
+    widths=[90,340,90,55,165,100,110,190,180]
     hints={label:f'본인부담률 {label} ({rate}%) 인정여부' for label,rate in RATE_LABELS.items()}
     hints['중복인정']='급여와 선별급여(50%, 80%, 90%) 중복인정 여부'
     config={name:st.column_config.TextColumn(name,width=w,help=hints.get(name,name)) for name,w in zip(table.columns,widths)}
-    st.caption('행 왼쪽 선택란을 클릭하면 심평원 전체 상세정보가 열립니다. A=50% · B=80% · E=90% · F=95% · —=미제공')
+    st.caption('행 왼쪽 선택란을 클릭하면 본인부담률 A/B/E/F, 중복인정여부 및 심평원 전체 상세정보가 열립니다.')
     epoch=st.session_state.get('selection_epoch',0)
     table_key=f'results_{epoch}_{page}_{q}_{CSV.stat().st_mtime_ns}'
     event=st.dataframe(table,hide_index=True,use_container_width=True,height=min(700,38+35*len(table)),column_config=config,key=table_key,on_select='rerun',selection_mode='single-row')
@@ -491,7 +487,6 @@ else:
             st.caption(f'{r.mcatCd} · {r.kind}')
             st.write(f'상한가: **{money(r.mxUnprc)}** · 적용: {r.adtStaDd}')
             st.write(f'규격: {r.nomNm} / 단위: {r.unit}')
-            st.caption(' · '.join(f'{label}: {r[k] or "—"}' for k,label in EXTRA.items()))
             st.caption(f'{r.mnfEntpNm} / {r.impEntpNm}')
             if st.button('전체 상세정보',key=f'open_{i}',use_container_width=True):
                 detail_dialog(i)
