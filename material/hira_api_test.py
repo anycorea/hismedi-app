@@ -299,15 +299,24 @@ def render_review():
         last=logs[-1]
         for col,(label,value) in zip(st.columns(4),[('점검 코드',f"{last.get('점검코드') or '—'} / {last.get('대상코드') or '—'}"),('신규 변경',last.get('신규승인대기') or '—'),('확인 필요',last.get('확인필요') or '—'),('조회 오류',last.get('조회오류') or '—')]): review_metric(col,label,value)
         stamp=last.get('종료일시') or last.get('시작일시','')
-        st.caption('최근 점검: '+stamp.replace('T',' ')[:19])
         try: fresh=0 <= (datetime.now(KST)-datetime.fromisoformat(stamp)).total_seconds() <= 26*3600
         except (TypeError,ValueError): fresh=False
-        if not fresh or last.get('상태') not in ('완료','확인필요'): st.warning('자동점검 상태: '+last.get('상태','미확인')+(' · 최신 기록 확인 필요' if not fresh else ''))
-        elif last.get('상태')=='확인필요': st.caption('자동점검 완료 · 확인 필요 품목은 아래 변경관리에서 확인하세요.')
-        else: st.caption('자동점검 정상 완료')
+        if not fresh or last.get('상태') not in ('완료','확인필요'):
+            status_text='자동점검 상태: '+last.get('상태','미확인')+(' · 최신 기록 확인 필요' if not fresh else '')
+        elif last.get('상태')=='확인필요':
+            status_text='자동점검 완료 · 확인 필요 품목은 아래 변경관리에서 확인하세요.'
+        else:
+            status_text='자동점검 정상 완료'
+        from html import escape
+        st.markdown('<div style="font-size:.85rem;line-height:1.5;display:flex;flex-wrap:wrap;gap:.25rem .8rem;align-items:baseline">'
+                    '<strong style="color:#c62828">최근 점검: '+escape(stamp.replace('T',' ')[:19] or '미확인')+'</strong>'
+                    '<span>'+escape(status_text)+'</span></div>',unsafe_allow_html=True)
     else: st.info('자동점검 기록이 없습니다.')
     pending=[r for r in changes if r.get('상태') in ('대기','승인') and r.get('변경ID') not in completed]
-    with st.expander(f'상한가 변경관리 · OCS 미처리 {len(pending):,}건', expanded=False):
+    review_count = last.get('확인필요','') if logs else ''
+    review_count = f'{int(review_count):,}' if str(review_count).isdigit() else '—'
+    with st.expander(f'상한가 변경관리(확인필요 {review_count}건)', expanded=False):
+        st.markdown(f'**OCS 미처리 {len(pending):,}건**')
         if pending:
             # Explicit selection; no automatic writes from row clicks.
             event=st.dataframe(pd.DataFrame([view(r) for r in pending]),hide_index=True,use_container_width=True,on_select='rerun',selection_mode='single-row',key='ocs_pending_'+__import__('hashlib').sha256('|'.join(r['변경ID'] for r in pending).encode()).hexdigest()[:16])
@@ -394,13 +403,13 @@ if go and not clear:
     st.session_state['page']=0
     st.session_state.pop('official',None)
     st.session_state['selection_epoch']=st.session_state.get('selection_epoch',0)+1
-render_review()
 q=st.session_state.get('query','')
 if not q:
     st.info('검색어를 입력하세요. 예: 카테터 5FR')
-    st.stop()
-if len(q)<2:
+elif len(q)<2:
     st.warning('검색어는 2글자 이상 입력하세요.')
+render_review()
+if len(q)<2:
     st.stop()
 hits=search(df,text,q)
 st.write(f'검색결과 **{len(hits):,}건**')
