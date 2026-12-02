@@ -297,7 +297,7 @@ def render_review():
     changes=[r for r in changes if r.get('변경항목')=='Hira_상한금액']
     if logs:
         last=logs[-1]
-        for col,(label,value) in zip(st.columns(4),[('점검 코드',f"{last.get('점검코드') or '—'} / {last.get('대상코드') or '—'}"),('신규 변경',last.get('신규승인대기') or '—'),('확인 필요',last.get('확인필요') or '—'),('조회 오류',last.get('조회오류') or '—')]): review_metric(col,label,value)
+
         stamp=last.get('종료일시') or last.get('시작일시','')
         try: fresh=0 <= (datetime.now(KST)-datetime.fromisoformat(stamp)).total_seconds() <= 26*3600
         except (TypeError,ValueError): fresh=False
@@ -308,9 +308,11 @@ def render_review():
         else:
             status_text='자동점검 정상 완료'
         from html import escape
-        st.markdown('<div style="font-size:.85rem;line-height:1.5;display:flex;flex-wrap:wrap;gap:.25rem .8rem;align-items:baseline">'
-                    '<strong style="color:#c62828">최근 점검: '+escape(stamp.replace('T',' ')[:19] or '미확인')+'</strong>'
-                    '<span>'+escape(status_text)+'</span></div>',unsafe_allow_html=True)
+        st.markdown('<div class="hira-review-stats"><div class="hira-review-time">'
+                    '<strong>최근 점검: '+escape(stamp.replace('T',' ')[:19] or '미확인')+'</strong>'
+                    '<span>'+escape(status_text)+'</span></div>'+''.join(
+                    '<div class="hira-review-metric"><span>'+escape(label)+'</span><b>'+escape(str(value))+'</b></div>'
+                    for label,value in [('점검 코드',f"{last.get('점검코드') or '—'} / {last.get('대상코드') or '—'}"),('신규 변경',last.get('신규승인대기') or '—'),('확인 필요',last.get('확인필요') or '—'),('조회 오류',last.get('조회오류') or '—')])+'</div>',unsafe_allow_html=True)
     else: st.info('자동점검 기록이 없습니다.')
     pending=[r for r in changes if r.get('상태') in ('대기','승인') and r.get('변경ID') not in completed]
     review_count = last.get('확인필요','') if logs else ''
@@ -349,6 +351,241 @@ def render_review():
         if rows: st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
         else: st.info('OCS 수정완료 기록이 없습니다.')
 
+def safe_str(v): return "" if v is None else str(v).strip()
+
+def posint(v, allow_zero=False):
+    try:
+        x=int(safe_str(v).replace(',',''))
+        if str(x)!=safe_str(v).replace(',',''): raise ValueError()
+    except Exception: raise ValueError('수량은 정수여야 합니다.')
+    if x<(0 if allow_zero else 1) or x>100000000: raise ValueError('수량 범위를 확인하세요.')
+    return x
+
+def pack_details(row, *, strict=False):
+    """Return (ordering/pack unit, inventory unit, units per pack).
+
+    Legacy single-unit items default 1:1; BOX/PACK without a verified factor are never
+    silently interpreted as EA.
+    """
+    unit=safe_str(row.get('관리단위','')).upper().strip()
+    raw=safe_str(row.get('관리단위당수량','')).strip()
+    factor=posint(raw) if raw else 1
+    base=infer_inventory_unit(unit, row.get('재고기준단위',''), factor)
+    if unit in ('BOX','PACK','SET','KIT','ROLL','BAG','CASE') and not raw and (strict or base!=unit):
+        raise ValueError('포장단위 품목은 관리단위당수량(예: 1 BOX=20 EA)을 입력해야 합니다.')
+    if factor>1 and (not base or base==unit):
+        raise ValueError('환산수량이 1보다 크면 재고기준단위(EA 등)를 관리단위와 다르게 지정해야 합니다.')
+    if unit==base and factor!=1:
+        raise ValueError('관리단위와 재고기준단위가 같으면 환산수량은 1이어야 합니다.')
+    return unit,base,factor
+
+def infer_inventory_unit(unit: str, existing_base: str = "", factor: int = 1) -> str:
+    """Keep established inventory units. New boxed items use EA as the counting unit.
+
+    Non-box composite units must not be guessed to be EA when factor > 1.
+    """
+    unit = safe_str(unit).upper().strip()
+    existing_base = safe_str(existing_base).upper().strip()
+    if not unit:
+        return ""
+    if existing_base and existing_base != unit:
+        return existing_base
+    if existing_base == unit and factor == 1:
+        return existing_base
+    if unit in ("BOX", "PACK", "BAG", "CASE"):
+        return "EA"
+    if factor > 1:
+        raise ValueError('이 품목은 낱개 기준단위가 불명확합니다. 기존 데이터 확인 후 환산수량을 설정해 주세요.')
+    return existing_base or unit
+
+def normalize(s):
+    s=safe_str(s).casefold().replace('㎖','ml').replace('cc','ml')
+    return re.sub(r'[^a-z0-9가-힣]','',s)
+
+def next_id(rows):
+    numbers=[int(r['병원품목ID'][1:]) for r in rows if re.fullmatch(r'H\d+',r.get('병원품목ID',''))]
+    return 'H'+str(max(numbers,default=0)+1).zfill(4)
+
+def hira_value(raw, names):
+    for name in names:
+        value=safe_str(raw.get(name,''))
+        if value:return value
+    return ''
+
+def hira_normalized_date(value):
+    value=safe_str(value)
+    return f'{value[:4]}-{value[4:6]}-{value[6:]}' if re.fullmatch(r'\d{8}',value) else value
+
+def hira_official_fields(raw):
+    return {key: (hira_normalized_date(hira_value(raw,names)) if '일자' in key else hira_value(raw,names))
+        for key,names in HIRA_API_TO_LOCAL.items()}
+
+HIRA_API_TO_LOCAL = {
+    'Hira_코드': ('mcatCd',),
+    'Hira_품명': ('itmNm',),
+    'Hira_규격': ('nomNm',),
+    'Hira_단위': ('unit',),
+    'Hira_상한금액': ('mxUnprc',),
+    'Hira_제조회사': ('mnfEntpNm',),
+    'Hira_제조수입업소': ('impEntpNm',),
+    'Hira_중분류': ('mdivCdNm',),
+    'Hira_중분류코드': ('mdivCd',),
+    'Hira_구분': ('payTpNm','tmcatPayTpCd'),
+    'Hira_재질': ('matNm',),
+    'Hira_적용일자': ('adtStaDd',),
+    'Hira_종료일자': ('adtEndDd',),
+}
+
+def verified_index_selection(chosen, official_records):
+    """Only use a currently effective authoritative row matched to chosen code/spec/product."""
+    import datetime as _dt
+    today=datetime.now(KST).date().isoformat()
+    def standard(v):return re.sub(r'[^a-z0-9가-힣]','',safe_str(v).casefold())
+    wanted_code=safe_str(chosen.get('mcatCd')).upper()
+    wanted_name=standard(chosen.get('itmNm'))
+    wanted_spec=standard(chosen.get('nomNm'))
+    wanted_maker=standard(chosen.get('mnfEntpNm'))
+    options=[]
+    for r in official_records:
+        if safe_str(r.get('mcatCd')).upper()!=wanted_code:continue
+        start=hira_normalized_date(r.get('adtStaDd',''))
+        end=hira_normalized_date(r.get('adtEndDd',''))
+        if start and start>today:continue
+        if end and not end.startswith('9999') and end<today:continue
+        if standard(r.get('itmNm'))!=wanted_name:continue
+        # Both '전규격' and concrete specs must match the selected row rather than guessed conversion.
+        if standard(r.get('nomNm'))!=wanted_spec:continue
+        if wanted_maker and standard(r.get('mnfEntpNm')) != wanted_maker:continue
+        options.append(r)
+    unique={tuple(safe_str(r.get(k)) for k in ('mcatCd','itmNm','nomNm','mnfEntpNm','adtStaDd','adtEndDd','mxUnprc')):r for r in options}
+    if len(unique)!=1:
+        raise ValueError(f'현행 공식자료에서 동일 품명·규격의 확정 기록 {len(unique)}건. 자동연결하지 않고 검토가 필요합니다.')
+    return next(iter(unique.values()))
+
+
+def registration_rows(name):
+    values=review_book().worksheet(name).get_all_values()
+    if not values: raise ValueError('시트 헤더를 확인하세요.')
+    headers=[safe_str(x) for x in values[0]]
+    if len([x for x in headers if x])!=len(set(x for x in headers if x)):
+        raise ValueError('시트 헤더가 중복되어 있습니다.')
+    return headers,[{h:safe_str(row[i]) if i<len(row) else '' for i,h in enumerate(headers) if h} for row in values[1:] if any(row)]
+
+
+def registration_master(eid,pin):
+    import hashlib,hmac,time
+    if time.time()<st.session_state.get('reg_lock_until',0):
+        raise ValueError('인증 시도가 많습니다. 15분 후 다시 시도하세요.')
+    _,users=registration_rows('Emp')
+    user=next((r for r in users if r.get('사번')==eid and r.get('권한','').upper()=='MASTER' and r.get('사용여부','Y').upper()!='N' and r.get('변경필요','').upper()!='Y'),None)
+    ok=False
+    if user and re.fullmatch(r'\d{6,12}',pin):
+        try:
+            digest=hashlib.pbkdf2_hmac('sha256',pin.encode(),bytes.fromhex(user.get('PIN솔트','')),260000)
+            ok=hmac.compare_digest(digest,bytes.fromhex(user.get('PIN해시','')))
+        except (ValueError,TypeError): pass
+    if not ok:
+        count=st.session_state.get('reg_failures',0)+1
+        st.session_state['reg_failures']=count
+        if count>=5:
+            st.session_state['reg_lock_until']=time.time()+900
+            st.session_state['reg_failures']=0
+        raise ValueError('MASTER 사번·PIN 또는 계정 상태를 확인하세요.')
+    st.session_state['reg_failures']=0
+    return user
+
+
+def save_registration(fields, chosen, eid, pin):
+    if st.secrets.get('review',{}).get('enabled',False) is not True:
+        raise ValueError('변경관리 기능이 비활성화되어 있습니다.')
+    registration_master(eid,pin)
+    sys.path.insert(0,str(BASE.parent))
+    from hira_sync_core import fetch_code
+    live=verified_index_selection(chosen,fetch_code(chosen['mcatCd'],str(st.secrets['hira_api']['service_key']).strip()))
+    official_fields=hira_official_fields(live)
+    if not all(official_fields.get(k) for k in ('Hira_코드','Hira_품명','Hira_적용일자')):
+        raise ValueError('공식정보 필수 항목을 확인할 수 없습니다.')
+    headers,rows=registration_rows('Hospital_Master')
+    required={'병원품목ID','관리품명','관리규격','관리단위','관리단위당수량','사용여부','Hira_코드','Hira_상한금액','OCS_수가코드','OCS_표준코드','대분류','중분류'}
+    if not required.issubset(headers): raise ValueError('Hospital_Master 필수 헤더를 확인하세요.')
+    if not all(fields.get(k) for k in ('관리품명','관리규격','관리단위','OCS_수가코드')): raise ValueError('필수 입력 항목을 확인하세요.')
+    pack_details(fields,strict=True)
+    if any(normalize(r.get('관리품명'))==normalize(fields['관리품명']) and normalize(r.get('관리규격'))==normalize(fields['관리규격']) for r in rows):
+        raise ValueError('동일한 관리품명·규격이 이미 등록되어 있습니다.')
+    if any(safe_str(r.get('OCS_수가코드')).upper()==fields['OCS_수가코드'].upper() for r in rows):
+        raise ValueError('동일 OCS 수가코드가 이미 등록되어 있습니다.')
+    stamp=datetime.now(KST).isoformat(timespec='seconds')
+    iid=next_id(rows)
+    fields={**fields,**official_fields,'병원품목ID':iid,'OCS_한글명':fields['관리품명'],'등록자':eid,'수정자':eid,'등록일':stamp,'수정일':stamp}
+    review_book().worksheet('Hospital_Master').append_row([safe_str(fields.get(h,'')) for h in headers],value_input_option='RAW')
+    review_rows.clear()
+    return iid
+
+
+@st.dialog('OCS 신규등록',width='large')
+def registration_dialog():
+    st.caption('심평원 품목 선택 → 최신 공식정보 확인 → 병원 OCS 정보 입력 → Hospital_Master 등록')
+    st.caption('실제 OCS 프로그램을 직접 수정하지 않습니다.')
+    with st.form('reg_search'):
+        a,b=st.columns([5,1],vertical_alignment='bottom')
+        q=a.text_input('심평원 품목 검색',placeholder='품명 · 규격 · 코드 · 업체명',key='reg_query')
+        go=b.form_submit_button('검색',type='primary',use_container_width=True)
+    if go:
+        st.session_state.pop('reg_selected',None)
+        st.session_state['reg_hits']=[]
+        if len(q.strip())<2: st.warning('검색어는 2글자 이상 입력하세요.')
+        else:
+            data,index=load_catalog(str(CSV),CSV.stat().st_mtime_ns)
+            hits=search(data,index,q.strip())
+            st.session_state['reg_hits']=hits.head(100).to_dict('records')
+            st.session_state['reg_total']=len(hits)
+    hits=st.session_state.get('reg_hits',[])
+    if hits:
+        st.caption(f"검색 결과 {st.session_state.get('reg_total',len(hits)):,}건 · 최대 100건 표시")
+        ix=st.selectbox('등록할 심평원 품목',range(len(hits)),format_func=lambda i:f"{hits[i]['mcatCd']} | {hits[i]['itmNm']} | {hits[i]['nomNm']} | {hits[i]['mnfEntpNm']}",index=None, key='reg_pick_'+__import__('hashlib').sha256(str(hits).encode()).hexdigest()[:12])
+        if ix is not None and st.button('최신 공식정보 확인 후 적용',type='primary'):
+            st.session_state.pop('reg_selected',None)
+            try:
+                selected=verified_index_selection(hits[ix],official(hits[ix]['mcatCd']))
+                st.session_state['reg_selected']=selected
+                st.session_state['reg_revision']=st.session_state.get('reg_revision',0)+1
+            except Exception: st.error('현행 공식정보를 확정할 수 없습니다. 품명·규격·제조사 및 적용일을 확인하세요.')
+    elif go: st.info('검색 결과가 없습니다.')
+    selected=st.session_state.get('reg_selected')
+    if not selected: return
+    st.dataframe(detail_table([selected]),hide_index=True,use_container_width=True)
+    rev=st.session_state.get('reg_revision',0)
+    with st.form(f'reg_save_{rev}'):
+        a,b,c=st.columns(3)
+        name=a.text_input('관리품명 (OCS 품명) *')
+        spec=b.text_input('관리규격 *',value=selected.get('nomNm',''))
+        unit=c.text_input('관리단위 *',value=selected.get('unit') or 'EA')
+        a,b=st.columns(2)
+        factor=a.number_input('관리단위당 수량',1,100000000,1)
+        base=b.text_input('재고기준단위 (선택)',help='BOX/PACK은 EA로 자동 환산. 기타 복합 단위는 직접 확인하세요.')
+        a,b,c=st.columns(3)
+        major=a.text_input('대분류');middle=b.text_input('중분류');enabled=c.selectbox('사용여부',['Y','N'])
+        a,b=st.columns(2)
+        ocs=a.text_input('OCS 수가코드 *'); standard=b.text_input('OCS 표준코드')
+        vendor=st.text_input('업체 제품명');note=st.text_input('비고');deps=st.text_input('주요 사용부서 (선택, 쉼표로 구분)')
+        st.caption('저장 시에만 기존 MASTER 사번·PIN을 확인합니다.')
+        a,b=st.columns(2);eid=a.text_input('MASTER 사번',max_chars=6);pin=b.text_input('PIN',type='password',max_chars=12)
+        agree=st.checkbox('동일·유사 품목과 실제 OCS 등록 정보를 확인했습니다.')
+        save=st.form_submit_button('신규 품목 저장',type='primary',use_container_width=True)
+    if save:
+        try:
+            if not agree: raise ValueError('중복 및 등록정보 확인에 체크하세요.')
+            unit=unit.strip().upper();base=infer_inventory_unit(unit,base,int(factor))
+            fields={'관리품명':name.strip(),'관리규격':spec.strip(),'관리단위':unit,'관리단위당수량':str(factor),'재고기준단위':base,'대분류':major.strip(),'중분류':middle.strip(),'사용여부':enabled,'OCS_수가코드':ocs.strip(),'OCS_표준코드':standard.strip(),'업체_제품명':vendor.strip(),'비고':note.strip(),'부서명':deps.strip()}
+            iid=save_registration(fields,selected,eid.strip(),pin)
+        except ValueError as exc: st.error(str(exc))
+        except Exception: st.error('저장 또는 공식정보 조회 실패. 재시도 전에 등록 여부를 확인하세요.')
+        else:
+            st.session_state['reg_notice']=f'{iid} 신규 품목 등록 완료'
+            for k in ('reg_selected','reg_hits','reg_total'):st.session_state.pop(k,None)
+            st.rerun()
+
+
 st.set_page_config(page_title='HISMEDI 치료재료대 조회', layout='wide')
 try:
     st.set_option('client.disableDataExport', True)
@@ -367,6 +604,13 @@ st.markdown("""<style>
 }
 [data-testid="stMainBlockContainer"] h2 {padding: 0; margin: 0; line-height: 1.25;}
 [data-testid="stVerticalBlockBorderWrapper"] {overflow-wrap:anywhere;}
+ .hira-review-stats {display:grid;grid-template-columns:minmax(280px,2.5fr) repeat(4,minmax(85px,1fr));gap:18px;align-items:center;border-top:1px solid rgba(128,128,128,.35);border-bottom:1px solid rgba(128,128,128,.35);padding:17px 0;margin:5px 0 9px;}
+.hira-review-time {display:flex;flex-direction:column;gap:7px;font-size:.82rem;line-height:1.45;}
+.hira-review-time strong {color:#c62828;font-size:.9rem;}
+.hira-review-metric {text-align:center;display:flex;flex-direction:column;gap:9px;padding:5px 0;}
+.hira-review-metric span {font-size:.85rem;}
+.hira-review-metric b {font-size:1.35rem;font-variant-numeric:tabular-nums;}
+@media(max-width:900px) {.hira-review-stats {grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;} .hira-review-time {grid-column:1/-1;} .hira-review-metric b {font-size:1.1rem;}}
 @media(max-width:600px) {
     [data-testid="stMainBlockContainer"], .block-container {
         padding-top: 3.9rem !important;
@@ -391,14 +635,15 @@ source_dates = sorted({m.group(0) for s in df.source.unique() for m in re.findit
 st.caption(f'HISMEDI · {len(df):,}건 · 원본 적용일: '+(' / '.join(source_dates) if source_dates else '원본 파일 확인')+'　|　청구 전 해당 고시 및 공식 적용정보를 확인하세요.')
 with st.form('search_form'):
     if mode == '표형':
-        field,a,b = st.columns([6, 1, 1], vertical_alignment='bottom')
+        field,a,b,c = st.columns([6, 1, 1, 1.65], vertical_alignment='bottom')
         field.text_input('통합검색',key='query_input',placeholder='품명, 코드, 규격, 업체명',max_chars=120,label_visibility='collapsed')
     else:
         st.text_input('통합검색',key='query_input',placeholder='품명, 코드, 규격, 업체명',max_chars=120,label_visibility='collapsed')
-        a,b = st.columns(2)
+        a,b,c = st.columns([1,1,1.7])
     go = a.form_submit_button('검색',type='primary',use_container_width=True)
     clear = b.form_submit_button('초기화',on_click=reset,use_container_width=True)
-if go and not clear:
+    new = c.form_submit_button('＋ OCS 신규등록',type='primary',use_container_width=True)
+if go and not clear and not new:
     st.session_state['query']=st.session_state.query_input.strip()
     st.session_state['page']=0
     st.session_state.pop('official',None)
@@ -408,7 +653,12 @@ if not q:
     st.info('검색어를 입력하세요. 예: 카테터 5FR')
 elif len(q)<2:
     st.warning('검색어는 2글자 이상 입력하세요.')
+notice=st.session_state.pop('reg_notice',None)
+if notice: st.success(notice)
 render_review()
+if new:
+    for k in ('reg_selected','reg_hits','reg_total','reg_query','reg_pick'):st.session_state.pop(k,None)
+    registration_dialog()
 if len(q)<2:
     st.stop()
 hits=search(df,text,q)
@@ -487,7 +737,7 @@ if mode=='표형':
     signature=(table_key,tuple(rows))
     if signature!=st.session_state.get('last_selection'):
         st.session_state['last_selection']=signature
-        if rows and 0<=rows[0]<len(visible):
+        if not new and rows and 0<=rows[0]<len(visible):
             detail_dialog(visible.index[rows[0]])
 else:
     for i,r in visible.iterrows():
@@ -497,7 +747,7 @@ else:
             st.write(f'상한가: **{money(r.mxUnprc)}** · 적용: {r.adtStaDd}')
             st.write(f'규격: {r.nomNm} / 단위: {r.unit}')
             st.caption(f'{r.mnfEntpNm} / {r.impEntpNm}')
-            if st.button('전체 상세정보',key=f'open_{i}',use_container_width=True):
+            if st.button('전체 상세정보',key=f'open_{i}',use_container_width=True) and not new:
                 detail_dialog(i)
 if last:
     a,b,c=st.columns(3)
