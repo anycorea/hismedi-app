@@ -66,22 +66,47 @@ def reset_page():
     st.session_state['page'] = 0
 
 st.set_page_config(page_title='HISMEDI 치료재료대 조회', layout='wide')
-choice = st.radio('보기 방식', ['자동', '표형', '카드형'], horizontal=True, key='view_mode', on_change=reset_page)
+# Keep the heading below Streamlit's fixed toolbar, with no extra header row on PC.
+previous_choice = st.session_state.get('view_mode', '자동')
+initial_mode = auto_view() if previous_choice == '자동' else previous_choice
+max_width = '1450px' if initial_mode == '표형' else '780px'
+st.markdown("""<style>
+[data-testid="stMainBlockContainer"], .block-container {max-width: """ + max_width + """ !important;}
+[data-testid="stMainBlockContainer"], .block-container {
+    padding-top: 4rem !important;
+    padding-bottom: 1.5rem !important;
+}
+[data-testid="stMainBlockContainer"] h2 {padding: 0; margin: 0; line-height: 1.25;}
+[data-testid="stVerticalBlockBorderWrapper"] {overflow-wrap:anywhere;}
+@media(max-width:600px) {
+    [data-testid="stMainBlockContainer"], .block-container {
+        padding-top: 3.9rem !important;
+        padding-left: 1rem !important;
+        padding-right: 1rem !important;
+    }
+}
+</style>""", unsafe_allow_html=True)
+heading, controls = st.columns([3, 2], vertical_alignment='center')
+with heading:
+    st.markdown('## 치료재료대 조회')
+with controls:
+    choice = st.radio('보기 방식', ['자동', '표형', '카드형'], horizontal=True,
+                      key='view_mode', on_change=reset_page, label_visibility='collapsed')
 mode = auto_view() if choice == '자동' else choice
-
-st.markdown('''<style>.block-container{max-width:''' + ('1450px' if mode == '표형' else '780px') + ''';padding-top:3rem;padding-bottom:2rem;} [data-testid="stVerticalBlockBorderWrapper"]{overflow-wrap:anywhere;} @media(max-width:600px){.block-container{padding-left:1rem;padding-right:1rem;}}</style>''', unsafe_allow_html=True)
-st.title('치료재료대 조회')
 try:
     df, text = load_catalog(str(CSV), CSV.stat().st_mtime_ns)
 except Exception:
     st.error('검색 인덱스를 읽을 수 없습니다. material/hira_catalog_index.csv를 확인하세요.')
     st.stop()
 source_dates = sorted({m.group(0) for s in df.source.unique() for m in re.finditer(r'20\d{2}\.\d{1,2}\.\d{1,2}\.',s)},key=lambda s:tuple(map(int,s.strip('.').split('.'))))
-st.caption(f'HISMEDI · {len(df):,}건 · 원본 적용일: '+(' / '.join(source_dates) if source_dates else '원본 파일 확인'))
-st.caption('마스터파일 참고자료입니다. 청구 전 해당 고시 및 공식 적용정보를 확인하세요.')
+st.caption(f'HISMEDI · {len(df):,}건 · 원본 적용일: '+(' / '.join(source_dates) if source_dates else '원본 파일 확인')+'　|　청구 전 해당 고시 및 공식 적용정보를 확인하세요.')
 with st.form('search_form'):
-    st.text_input('통합검색',key='query_input',placeholder='품명, 코드, 규격, 업체명',max_chars=120)
-    a,b = st.columns(2)
+    if mode == '표형':
+        field,a,b = st.columns([6, 1, 1], vertical_alignment='bottom')
+        field.text_input('통합검색',key='query_input',placeholder='품명, 코드, 규격, 업체명',max_chars=120,label_visibility='collapsed')
+    else:
+        st.text_input('통합검색',key='query_input',placeholder='품명, 코드, 규격, 업체명',max_chars=120,label_visibility='collapsed')
+        a,b = st.columns(2)
     go = a.form_submit_button('검색',type='primary',use_container_width=True)
     clear = b.form_submit_button('초기화',on_click=reset,use_container_width=True)
 if go and not clear:
