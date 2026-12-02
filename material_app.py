@@ -245,6 +245,21 @@ def render_style():
     [data-testid="stMain"] [role="radiogroup"] label p{font-size:13px!important;}
     [data-testid="stMain"] [data-testid="stDataFrame"]{max-width:100%;}
     [data-testid="stMetric"] [data-testid="stMetricValue"] {font-size:1.35rem!important;}
+    [data-testid="stMetric"] {
+        text-align: center !important;
+    }
+    [data-testid="stMetricLabel"] {
+        justify-content: center !important;
+    }
+    [data-testid="stMetricValue"] {
+        text-align: center !important;
+        justify-content: center !important;
+        width: 100% !important;
+    }
+    [data-testid="stMetricValue"] > div {
+        width: 100% !important;
+        text-align: center !important;
+    }
     [data-testid="stMain"] [role="radiogroup"] {gap:.4rem!important;flex-wrap:wrap!important;}
     [data-testid="stMain"] [role="radiogroup"] label {padding:.35rem .65rem!important;border-radius:7px!important;background:#f5f8fc!important;border:1px solid #dce5f0!important;}
     h2 {font-size: 1.18rem !important;}
@@ -1377,7 +1392,65 @@ def render_hira_changes():
     st.subheader('심평원 변경 검토')
     st.caption('병원 보유품목을 품명으로 찾거나 전체 점검합니다. 코드 입력은 필요 없습니다. 변경 승인 전까지 DB 원본은 그대로 유지됩니다.')
     _,items=catalog()
-    st.info('자동 점검 결과는 아래 승인 대기 목록에 저장됩니다. 자동 점검은 GitHub Actions 설정 후 작동합니다.')
+    try:
+        _, logs = load('HIRA_Check_Log')
+        if logs:
+            latest = logs[-1]
+            status = latest.get('상태', '')
+            started = latest.get('시작일시', '')
+            ended = latest.get('종료일시', '')
+
+            st.markdown('#### 심평원 자동점검 현황')
+
+            a, b, c, d = st.columns(4)
+
+            a.metric(
+                '점검 코드',
+                f"{latest.get('점검코드') or '—'} / "
+                f"{latest.get('대상코드') or '—'}"
+            )
+            b.metric(
+                '신규 변경',
+                latest.get('신규승인대기') or '—'
+            )
+            c.metric(
+                '확인 필요',
+                latest.get('확인필요') or '—'
+            )
+            d.metric(
+                '조회 오류',
+                latest.get('조회오류') or '—'
+            )
+
+            st.caption(
+                '최근 점검: ' +
+                (ended or started).replace('T', ' ')[:19]
+            )
+
+            stale = False
+            try:
+                elapsed = datetime.now(KST) - datetime.fromisoformat(
+                    ended or started
+                )
+                stale = elapsed.total_seconds() > 26 * 3600
+            except (ValueError, TypeError):
+                stale = True
+
+            if stale:
+                st.warning('최근 자동점검 기록을 확인해 주세요.')
+            elif status == '완료':
+                st.success('최근 자동점검 정상 완료')
+            elif status == '진행중':
+                st.info('자동점검 진행 중')
+            else:
+                st.warning('자동점검 결과 확인 필요: ' + status)
+        else:
+            st.info('아직 자동점검 기록이 없습니다.')
+
+    except WorksheetNotFound:
+        st.info('최초 자동점검 실행 후 기록이 표시됩니다.')
+    except Exception:
+        st.warning('자동점검 기록을 불러오지 못했습니다.')
     mode=st.radio('검토 범위',['병원 품목 검색·선택','전체 보유품목 순차점검'],horizontal=True,key='hira_change_mode')
     related_items=[]
     if mode=='병원 품목 검색·선택':
