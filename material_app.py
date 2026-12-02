@@ -1282,7 +1282,7 @@ def official_search(query: str, search_by: str = '품명', page: int = 1):
 @st.cache_data(ttl=3600, show_spinner=False)
 def local_hira_catalog():
     """One small local index; NEVER treat its 2026-11 snapshot as current official pricing."""
-    filepath=BASE_DIR/'hira_catalog_index.csv'
+    filepath=BASE_DIR/'material'/'hira_catalog_index.csv'
     if not filepath.is_file():
         raise ValueError('hira_catalog_index.csv가 없습니다. GitHub 루트에 색인 파일을 올려주세요.')
     frame=pd.read_csv(filepath,dtype=str,keep_default_na=False,encoding='utf-8-sig')
