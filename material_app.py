@@ -152,6 +152,29 @@ def department_options(user, include_all=False):
     if not allowed and user.get('소속부서') in names: allowed=[user['소속부서']]
     return {name:code for name,code in names.items() if name in allowed or code in allowed}
 
+def workflow_principal(user):
+    """Revalidate login and selected USER before any delegated write."""
+    _, rows=sheet_data('Emp')
+    login=next((r for r in rows if r['사번']==st.session_state.get('employee_id') and active(r.get('사용여부'))),None)
+    if not login:raise PermissionError('로그인 권한이 변경되었습니다.')
+    if user['사번']==login['사번']:
+        if login.get('권한')!=user.get('권한'):raise PermissionError('권한이 변경되었습니다.')
+        return login
+    if login.get('권한','').upper()!='MASTER' or not st.session_state.get('hm_user_mode') or st.session_state.get('hm_acting_user')!=user['사번']:
+        raise PermissionError('대리 업무 권한이 없습니다.')
+    target=next((r for r in rows if r['사번']==user['사번'] and active(r.get('사용여부')) and r.get('권한','').upper()=='USER'),None)
+    if not target:raise PermissionError('선택 직원의 권한이 변경되었습니다.')
+    if st.session_state.get('hm_acting_dept') not in department_options(target):raise PermissionError('선택 직원의 부서 권한이 변경되었습니다.')
+    return target
+
+
+def delegated_memo(user,memo,action):
+    actor=st.session_state.get('employee_id','')
+    if actor!=user['사번']:
+        return (memo+' | ' if memo else '')+f'[MASTER 대리{action}: {actor}]'
+    return memo
+
+
 def posint(v, allow_zero=False):
     try:
         x=int(safe_str(v).replace(',',''))
@@ -268,7 +291,11 @@ def render_style():
     div[data-testid="stSidebar"] div[data-testid="stVerticalBlock"] {gap: .20rem;}
     [data-testid="stSidebar"] [data-testid="stImage"] img {object-fit:contain!important;object-position:center center!important;max-width:100%!important;height:auto!important;}
     [data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {padding-top:0!important;}
-    [data-testid="stSidebar"] [data-testid="stDivider"] {margin: .35rem 0!important;}
+    [data-testid="stSidebar"] [data-testid="stDivider"] {margin:0!important;padding:0!important;}
+    [data-testid="stSidebar"] hr {margin:.35rem 0!important;}
+    [data-testid="stSidebar"] [data-testid="stMarkdownContainer"]:has(> hr) {margin:0!important;padding:0!important;}
+    [data-testid="stSidebar"] [data-testid="stElementContainer"]:has(hr) {margin:0!important;padding:0!important;min-height:0!important;}
+
     [data-testid="stMain"] [data-testid="stVerticalBlock"] {scroll-margin-top:1.5rem;}
     /* Keep section navigation clear of Streamlit's floating toolbar. */
     [data-testid="stMain"] [class*="st-key-hm_section_tab_"] {
@@ -1009,7 +1036,7 @@ def render_inventory(user, preselected=None, selected_department=None):
     if st.button('재고 저장',type='primary',disabled=after<0):
         try:
             require_real_session_write()
-            _,ee=sheet_data('Emp');principal=next((r for r in ee if r['사번']==st.session_state.get('employee_id') and active(r['사용여부'])),None)
+            principal=workflow_principal(user)
             if not principal or code not in department_options(principal).values():raise PermissionError('부서 권한이 변경됐습니다.')
             _,ii=sheet_data('Hospital_Master');live=next((r for r in ii if r['병원품목ID']==iid),None)
             if not live or pack_details(live,strict=True)!=(unit,base,factor):raise ValueError('품목 단위가 변경됐습니다.')
@@ -1020,7 +1047,7 @@ def render_inventory(user, preselected=None, selected_department=None):
             if any(r.get('재고단위','').upper()!=base for r in ss+mm if r.get('부서코드')==code and r.get('병원품목ID')==iid):raise ValueError('기존 재고단위를 확인하세요.')
             final=actual-qty if mode=='사용량 입력' else qty
             if final<0:raise ValueError('보유량보다 사용량이 많습니다.')
-            append_fields('Hospital_Movement',{'이력ID':uuid.uuid4().hex,'처리일시':now(),'부서코드':code,'병원품목ID':iid,'구분':'사용' if mode=='사용량 입력' else '실사','변동수량':final-actual,'재고단위':base,'처리전재고':actual,'처리후재고':final,'처리자사번':principal['사번'],'비고':memo},h)
+            append_fields('Hospital_Movement',{'이력ID':uuid.uuid4().hex,'처리일시':now(),'부서코드':code,'병원품목ID':iid,'구분':'사용' if mode=='사용량 입력' else '실사','변동수량':final-actual,'재고단위':base,'처리전재고':actual,'처리후재고':final,'처리자사번':principal['사번'],'비고':delegated_memo(principal,memo,'재고처리')},h)
             dialog_done(f'저장 완료: {final:,} {base}')
         except (ValueError,PermissionError) as exc:st.error(str(exc))
 
@@ -1065,7 +1092,7 @@ def render_request_new(user, preselected=None, selected_department=None):
             try:
                 require_real_session_write()
                 hh,rr=sheet_data('Hospital_Request')
-                eh,empnow=sheet_data('Emp');fresh=next((r for r in empnow if r['사번']==user['사번'] and active(r['사용여부'])),None)
+                fresh=workflow_principal(user)
                 if not fresh or code not in department_options(fresh).values():raise PermissionError('신청 권한을 확인하세요.')
                 _,latest=sheet_data('Hospital_Master');by_id={r['병원품목ID']:r for r in latest}
                 payload=[]
@@ -1080,7 +1107,7 @@ def render_request_new(user, preselected=None, selected_department=None):
                         raise ValueError('등록 이후 포장규격이 변경되었습니다. 신청목록을 다시 구성하세요.')
                     payload.append([safe_str({'신청ID':uuid.uuid4().hex,'신청일':now(),'부서코드':code,'신청자사번':user['사번'],
                        '병원품목ID':item['병원품목ID'],'신청수량':item['신청수량'],'신청단위':item['신청단위'],'환산수량':item['환산수량'],'재고기준단위':item['재고기준단위'],
-                       '처리상태':'신청','비고':memo}.get(k,'')) for k in hh])
+                       '처리상태':'신청','비고':delegated_memo(fresh,memo,'신청')}.get(k,'')) for k in hh])
                 ws('Hospital_Request').append_rows(payload,value_input_option='RAW')
                 refresh();st.session_state['cart']=[];st.success(f'{len(payload)}건 신청 완료');st.rerun()
             except (ValueError,PermissionError) as exc:st.error(str(exc))
@@ -1191,8 +1218,7 @@ def render_requests(user, filter_item_id=None, department_code=None, task=None, 
         if st.button(f'{len(picks)}건 일괄 수령확인',type='primary',disabled=not receipt_check):
             try:
                 require_real_session_write()
-                _,fresh_users=sheet_data('Emp')
-                principal=next((e for e in fresh_users if e['사번']==st.session_state.employee_id and active(e.get('사용여부'))),None)
+                principal=workflow_principal(user)
                 if not principal:raise PermissionError('로그인 권한이 변경되었습니다.')
                 permitted=set(department_options(principal).values())
                 hh,live=sheet_data('Hospital_Request')
@@ -1229,6 +1255,8 @@ def render_requests(user, filter_item_id=None, department_code=None, task=None, 
                     ops.append({'range':f'{colref(hh.index("처리상태")+1)}{rec["_row"]}', 'values':[['수령완료']]})
                     if '수령일' in hh:ops.append({'range':f'{colref(hh.index("수령일")+1)}{rec["_row"]}', 'values':[[stamp]]})
                     if '수령자' in hh:ops.append({'range':f'{colref(hh.index("수령자")+1)}{rec["_row"]}', 'values':[[principal['사번']]]})
+                    if principal['사번']!=st.session_state.get('employee_id'):
+                        ops.append({'range':f'{colref(hh.index("비고")+1)}{rec["_row"]}', 'values':[[delegated_memo(principal,rec.get('비고',''),'수령')]]})
                 # Google Sheets batch: requests change state once; inventory totals derive from that state.
                 ws('Hospital_Request').batch_update(ops,value_input_option='RAW')
                 dialog_done(f'{len(ids)}건 수령완료 · 재고 자동반영')
@@ -1720,13 +1748,13 @@ def render_request_popup_body(user,item,dept,*,context='main'):
     if st.button('신청 확정',type='primary',disabled=bool(st.session_state.get('preview_user')),use_container_width=True):
         try:
             require_real_session_write()
-            _,ee=sheet_data('Emp');principal=next((r for r in ee if r['사번']==user['사번'] and active(r['사용여부'])),None)
+            principal=workflow_principal(user)
             if not principal or dept not in department_options(principal):raise PermissionError('신청부서 권한을 확인하세요.')
             _,ii=sheet_data('Hospital_Master');live=next((r for r in ii if r['병원품목ID']==item['병원품목ID']),None)
             if not live or not active(live['사용여부']) or pack_details(live,strict=True)!=(unit,base,factor):raise ValueError('품목 정보가 변경되었습니다. 다시 선택하세요.')
             if qty*factor>100000000:raise ValueError('환산수량 범위를 확인하세요.')
             h,_=sheet_data('Hospital_Request');require_columns(h,REQUEST_REQUIRED+['환산수량','재고기준단위'],'Hospital_Request')
-            append_fields('Hospital_Request',{'신청ID':uuid.uuid4().hex,'신청일':now(),'부서코드':department_options(principal)[dept],'신청자사번':principal['사번'],'병원품목ID':item['병원품목ID'],'신청수량':qty,'신청단위':unit,'환산수량':factor,'재고기준단위':base,'처리상태':'신청','비고':memo},h)
+            append_fields('Hospital_Request',{'신청ID':uuid.uuid4().hex,'신청일':now(),'부서코드':department_options(principal)[dept],'신청자사번':principal['사번'],'병원품목ID':item['병원품목ID'],'신청수량':qty,'신청단위':unit,'환산수량':factor,'재고기준단위':base,'처리상태':'신청','비고':delegated_memo(principal,memo,'신청')},h)
             dialog_done('물품 신청 완료')
         except (ValueError,PermissionError) as exc:st.error(str(exc))
 
@@ -1784,7 +1812,7 @@ def render_workspace(user):
     master=user.get('권한','').upper()=='MASTER' and not st.session_state.get('preview_user')
     deps=department_options(user)
     if not deps:st.warning('담당부서가 없습니다.');return
-    identity=(user['사번'],master)
+    identity=(user['사번'],master,st.session_state.get('hm_acting_dept') if user['사번']!=st.session_state.get('employee_id') else None)
     if st.session_state.get('hm_workspace_identity')!=identity:
         for k in ('hm_action','hm_scope','hm_dept','hm_query','hm_major','hm_middle','hm_active','hm_change_view'):st.session_state.pop(k,None)
         st.session_state['hm_workspace_identity']=identity
@@ -1801,7 +1829,7 @@ def render_workspace(user):
             history_clicked=c.button('신청·처리 관리',key='hm_history_open',type='primary',use_container_width=True)
         a,b,c,d,e=st.columns([1.3,3,1.2,1.3,1],vertical_alignment='bottom',gap='small')
         names=(['전체'] if master else [])+list(deps)
-        default='전체' if master else user.get('소속부서','')
+        default='전체' if master else (st.session_state.get('hm_acting_dept') if user['사번']!=st.session_state.get('employee_id') else user.get('소속부서',''))
         if st.session_state.get('hm_dept') not in names:st.session_state['hm_dept']=default if default in names else names[0]
         dept=a.selectbox('업무부서',names,key='hm_dept')
         q=b.text_input('품목검색',placeholder='품명 · 규격 · 코드 · 구입처',key='hm_query')
@@ -2072,8 +2100,6 @@ def main():
     real_master=user.get('권한','').upper()=='MASTER'
     st.session_state.pop('preview_user',None)
     display_user=user
-    if real_master and st.session_state.get('hm_user_mode'):
-        display_user={**user,'권한':'USER','관리부서':'전체'}
     menu=['물품관리','통계','심평원 조회','내 정보']
     if real_master:menu.insert(1,'시스템관리');menu.insert(-1,'상한가 변경관리')
     with st.sidebar:
@@ -2097,12 +2123,29 @@ def main():
         with b:
             if st.button('로그아웃',use_container_width=True):st.session_state.clear();st.rerun()
         if real_master:
-            st.toggle('USER 업무 화면',key='hm_user_mode',help='본인 MASTER 사번으로 실제 저장됩니다. 다른 직원으로 가장하지 않습니다.')
-            if st.session_state.get('hm_user_mode'):st.caption('실제 저장 · MASTER 본인 사번 기록')
+            st.toggle('USER 업무 화면',key='hm_user_mode')
+            if st.session_state.get('hm_user_mode'):
+                candidates=[r for r in users if r.get('권한','').upper()=='USER' and active(r.get('사용여부'))]
+                _, dd=departments()
+                by_dept={d['부서명']:[r for r in candidates if d['부서명'] in department_options(r)] for d in dd if active(d.get('사용여부'))}
+                by_dept={k:v for k,v in by_dept.items() if v}
+                if by_dept:
+                    dept=st.selectbox('부서',list(by_dept),key='hm_acting_dept')
+                    options={r['사번']:r for r in by_dept[dept]}
+                    if st.session_state.get('hm_acting_user') not in options:st.session_state.pop('hm_acting_user',None)
+                    eid=st.selectbox('이름',list(options),format_func=lambda x:options[x]['소속부서']+' · '+options[x]['이름'],key='hm_acting_user')
+                    display_user=options[eid]
+                else:
+                    st.warning('선택 가능한 USER가 없습니다.')
+            else:
+                st.session_state.pop('hm_acting_user',None)
+                st.session_state.pop('hm_acting_dept',None)
             render_sidebar_hira()
     choice=st.session_state.nav
     try:
-        if choice=='물품관리':render_workspace(display_user)
+        if choice in ('물품관리','통계') and real_master and st.session_state.get('hm_user_mode') and display_user['사번']==user['사번']:
+            st.info('USER 업무 화면에서 사용할 부서와 직원을 선택하세요.')
+        elif choice=='물품관리':render_workspace(display_user)
         elif choice=='시스템관리' and real_master:render_system_management()
         elif choice=='내 정보':render_personal(user)
         elif choice=='통계':render_statistics(display_user)
