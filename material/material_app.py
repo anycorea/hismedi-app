@@ -19,8 +19,10 @@ from PIL import Image
 from hira_sync_core import resolve_record as hira_resolve_record, price_change as hira_price_change, iso_date as hira_iso_date, fetch_code as hira_fetch_code
 
 BASE_DIR = Path(__file__).resolve().parent
-LOGO_FILE = BASE_DIR / "Hismedi_logo.png"
-BUILDING_FILE = BASE_DIR / "Hismedi_building.jpg"
+ROOT_DIR = BASE_DIR.parent
+
+LOGO_FILE = ROOT_DIR / "Hismedi_logo.png"
+BUILDING_FILE = ROOT_DIR / "Hismedi_building.jpg"
 try:
     page_icon = Image.open(LOGO_FILE).copy() if LOGO_FILE.is_file() else "🏥"
 except Exception:
