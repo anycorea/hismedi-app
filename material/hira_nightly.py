@@ -11,7 +11,7 @@ from datetime import datetime,timezone,timedelta
 import gspread
 import requests
 from google.oauth2.service_account import Credentials
-from hira_sync_core import fetch_code, resolve_record, price_change,tidy
+from hira_sync_core import fetch_code, resolve_record, assess_price,tidy
 KST=timezone(timedelta(hours=9))
 NEEDED=['변경ID','발견일시','병원품목ID','Hira_코드','변경항목','기존값','신규값','적용일자','고시번호','상태','승인자','승인일시','반영일시','출처','비고']
 
@@ -105,14 +105,13 @@ def check(book,key,stats,run_id):
                     ambiguous.append(reason)
                     review.append([run_id,hospital.get("병원품목ID",""),code,"확인필요",reason])
                     continue
-                old_price=re.sub(r'[\s,₩원]','',tidy(hospital.get('Hira_상한금액')))
-                new_price=re.sub(r'[\s,₩원]','',tidy(matched.get('mxUnprc')))
-                if not all(re.fullmatch(r'\d+(?:\.\d+)?',v) for v in (old_price,new_price)):
+                status,changed,reason=assess_price(hospital,matched)
+                if status=='review':
                     stats['ambiguous']+=1
-                    ambiguous.append('상한금액 미등록 또는 비교 불가')
-                    review.append([run_id,hospital.get('병원품목ID',''),code,'확인필요','병원 상한가 미등록 또는 형식 오류' if not re.fullmatch(r'\d+(?:\.\d+)?',old_price) else '심평원 상한가 미제공 또는 형식 오류'])
-                    continue
-                changed=price_change(hospital,matched)
+                    ambiguous.append(reason)
+                    review.append([run_id,hospital['병원품목ID'],code,'확인필요',reason])
+                elif status=='unpriced':
+                    review.append([run_id,hospital['병원품목ID'],code,'참고',reason])
                 if not changed:continue
                 k=(hospital['병원품목ID'],changed['변경항목'],changed['신규값'])
                 if k in pending:continue
