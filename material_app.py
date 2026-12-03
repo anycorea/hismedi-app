@@ -2429,16 +2429,35 @@ def main():
                 by_dept={d['부서명']:[r for r in candidates if d['부서명'] in department_options(r)] for d in dd if active(d.get('사용여부'))}
                 by_dept={k:v for k,v in by_dept.items() if v}
                 if by_dept:
+                    if st.session_state.get('hm_acting_dept') not in by_dept:
+                        st.session_state.pop('hm_acting_dept',None)
                     dept=st.selectbox('부서',list(by_dept),key='hm_acting_dept')
-                    options={r['사번']:r for r in by_dept[dept]}
-                    if st.session_state.get('hm_acting_user') not in options:st.session_state.pop('hm_acting_user',None)
-                    eid=st.selectbox('이름',list(options),format_func=lambda x:options[x]['소속부서']+' · '+options[x]['이름'],key='hm_acting_user')
-                    display_user=options[eid]
+                    options={r['사번']:r for r in sorted(by_dept[dept],key=lambda r:(r.get('이름',''),r['사번']))}
+                    if st.session_state.get('hm_acting_previous_dept')!=dept:
+                        st.session_state.pop('hm_acting_user',None)
+                        st.session_state.pop('hm_acting_user_pick',None)
+                        st.session_state['hm_acting_previous_dept']=dept
+                    if st.session_state.get('hm_acting_user') not in options:
+                        st.session_state.pop('hm_acting_user',None)
+                    if len(options)==1:
+                        eid=next(iter(options))
+                        st.session_state['hm_acting_user']=eid
+                        st.markdown('**이름:** '+escape(options[eid]['이름']))
+                    else:
+                        if st.session_state.get('hm_acting_user_pick') not in options:
+                            st.session_state.pop('hm_acting_user_pick',None)
+                        eid=st.selectbox('이름',list(options),format_func=lambda x:options[x]['소속부서']+' · '+options[x]['이름'],index=None,placeholder='담당 직원 선택',key='hm_acting_user_pick')
+                        st.session_state['hm_acting_user']=eid
+                    if eid in options:
+                        display_user=options[eid]
                 else:
+                    st.session_state.pop('hm_acting_user',None)
+                    st.session_state.pop('hm_acting_previous_dept',None)
                     st.warning('선택 가능한 USER가 없습니다.')
             else:
                 st.session_state.pop('hm_acting_user',None)
                 st.session_state.pop('hm_acting_dept',None)
+                st.session_state.pop('hm_acting_previous_dept',None)
             render_sidebar_hira()
     choice=st.session_state.nav
     try:
