@@ -107,7 +107,7 @@ def require_real_session_write():
         raise PermissionError('USER 화면 미리보기에서는 실제 저장이 차단됩니다. 본인 계정으로 로그인하여 테스트해 주세요.')
 
 def must_master():
-    if not master_authorized() or st.session_state.get('preview_user'):
+    if not master_authorized() or st.session_state.get('preview_user') or st.session_state.get('hm_user_mode'):
         raise PermissionError('MASTER 권한이 필요합니다.')
 
 EMP_REQUIRED=['사번','소속부서','이름','관리부서','권한','사용여부','PIN해시','PIN솔트','변경필요','최종수정일']
@@ -160,6 +160,8 @@ def workflow_principal(user):
     login=next((r for r in rows if r['사번']==st.session_state.get('employee_id') and active(r.get('사용여부'))),None)
     if not login:raise PermissionError('로그인 권한이 변경되었습니다.')
     if user['사번']==login['사번']:
+        if login.get('권한','').upper()=='MASTER' and st.session_state.get('hm_user_mode'):
+            raise PermissionError('USER 업무 화면에서 MASTER 본인으로 저장할 수 없습니다.')
         if login.get('권한')!=user.get('권한'):raise PermissionError('권한이 변경되었습니다.')
         return login
     if login.get('권한','').upper()!='MASTER' or not st.session_state.get('hm_user_mode') or st.session_state.get('hm_acting_user')!=user['사번']:
@@ -2284,10 +2286,10 @@ def render_staff_request(user):
         go=st.form_submit_button('관리자에게 요청',type='primary')
     if go:
         try:
-            _,ee=sheet_data('Emp');principal=next((r for r in ee if r['사번']==st.session_state.get('employee_id') and active(r['사용여부'])),None)
+            principal=workflow_principal(user)
             if not principal or dept not in department_options(principal):raise PermissionError('부서 권한을 확인하세요.')
             if not re.fullmatch(r'\d{6}',eid) or not name.strip():raise ValueError('대상 사번 6자리와 이름을 입력하세요.')
-            append_fields('Hospital_Staff_Request',{'요청ID':uuid.uuid4().hex,'요청일시':now(),'부서코드':deps[dept],'요청자사번':principal['사번'],'구분':kind,'대상사번':eid,'대상이름':name,'비고':memo,'상태':'대기'},h)
+            append_fields('Hospital_Staff_Request',{'요청ID':uuid.uuid4().hex,'요청일시':now(),'부서코드':deps[dept],'요청자사번':principal['사번'],'구분':kind,'대상사번':eid,'대상이름':name,'비고':delegated_memo(principal,memo,'담당자 요청'),'상태':'대기'},h)
             st.success('담당자 변경 요청을 저장했습니다.')
         except (ValueError,PermissionError) as exc:st.error(str(exc))
     visible=[r for r in rows if r['부서코드'] in deps.values()]
@@ -2400,12 +2402,13 @@ def main():
     st.session_state.pop('preview_user',None)
     display_user=user
     menu=['물품관리','통계','심평원 조회','내 정보']
-    if real_master:menu.insert(1,'시스템관리');menu.insert(-1,'상한가 변경관리')
+    delegated=real_master and bool(st.session_state.get('hm_user_mode'))
+    if real_master and not delegated:menu.insert(1,'시스템관리');menu.insert(-1,'상한가 변경관리')
     with st.sidebar:
         if BUILDING_FILE.is_file():
             left,col,right=st.columns([.7,1,.7])
             with col:st.image(str(BUILDING_FILE),use_container_width=True)
-        st.caption(f"{user['소속부서']} · {user['이름']} · {user['권한']}")
+        identity_slot=st.empty()
         if st.session_state.get('nav') not in menu:st.session_state.nav=menu[0]
         def nav_button(label):
             key='hm_nav_selected_' if st.session_state.nav==label else 'hm_nav_normal_'
@@ -2422,7 +2425,11 @@ def main():
         with b:
             if st.button('로그아웃',use_container_width=True):st.session_state.clear();st.rerun()
         if real_master:
-            st.toggle('USER 업무 화면',key='hm_user_mode')
+            def switch_user_mode():
+                st.session_state['nav']='물품관리'
+                for k in ('hm_acting_user','hm_acting_user_pick','hm_acting_dept','hm_acting_previous_dept','hm_workspace_identity','hm_last_selection','cart'):
+                    st.session_state.pop(k,None)
+            st.toggle('USER 업무 화면',key='hm_user_mode',on_change=switch_user_mode)
             if st.session_state.get('hm_user_mode'):
                 candidates=[r for r in users if r.get('권한','').upper()=='USER' and active(r.get('사용여부'))]
                 _, dd=departments()
@@ -2458,19 +2465,32 @@ def main():
                 st.session_state.pop('hm_acting_user',None)
                 st.session_state.pop('hm_acting_dept',None)
                 st.session_state.pop('hm_acting_previous_dept',None)
-            render_sidebar_hira()
+            if not delegated:render_sidebar_hira()
+        if delegated and display_user['사번']==user['사번']:
+            identity_slot.caption('USER · 담당 직원 선택 필요')
+        else:
+            shown_dept=st.session_state.get('hm_acting_dept') if delegated else display_user['소속부서']
+            identity_slot.caption(f"{shown_dept} · {display_user['이름']} · {display_user['권한']}")
     choice=st.session_state.nav
+    if choice not in menu:
+        st.session_state.nav='물품관리';st.rerun()
     try:
-        if choice in ('물품관리','통계') and real_master and st.session_state.get('hm_user_mode') and display_user['사번']==user['사번']:
+        if choice in ('물품관리','통계','내 정보') and delegated and display_user['사번']==user['사번']:
             st.info('USER 업무 화면에서 사용할 부서와 직원을 선택하세요.')
         elif choice=='물품관리':render_workspace(display_user)
-        elif choice=='시스템관리' and real_master:render_system_management()
-        elif choice=='내 정보':render_personal(user)
+        elif choice=='시스템관리' and real_master and not delegated:render_system_management()
+        elif choice=='내 정보':
+            if delegated:
+                st.subheader('내 정보')
+                st.write(f"**이름:** {display_user['이름']}　　**부서:** {display_user['소속부서']}　　**권한:** USER")
+                st.info('PIN 변경은 해당 직원 본인 로그인에서만 가능합니다.')
+                render_staff_request(display_user)
+            else:render_personal(user)
         elif choice=='통계':render_statistics(display_user)
         elif choice=='심평원 조회':
             st.subheader('심평원 조회')
             if st.button('심평원 검색 열기',type='primary'):hira_popup()
-        elif choice=='상한가 변경관리' and real_master:render_hira_changes()
+        elif choice=='상한가 변경관리' and real_master and not delegated:render_hira_changes()
     except (ValueError,PermissionError) as exc:st.error(str(exc))
     except Exception as exc:
         LOGGER.exception('HISMEDI workflow error')
