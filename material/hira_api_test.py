@@ -312,7 +312,7 @@ def render_review():
                     '<strong>최근 점검: '+escape(stamp.replace('T',' ')[:19] or '미확인')+'</strong>'
                     '<span>'+escape(status_text)+'</span></div>'+''.join(
                     '<div class="hira-review-metric"><span>'+escape(label)+'</span><b>'+escape(str(value))+'</b></div>'
-                    for label,value in [('점검 코드',f"{last.get('점검코드') or '—'} / {last.get('대상코드') or '—'}"),('신규 변경',last.get('신규승인대기') or '—'),('확인 필요',last.get('확인필요') or '—'),('조회 오류',last.get('조회오류') or '—')])+'</div>',unsafe_allow_html=True)
+                    for label,value in [('점검 코드',f"{last.get('점검코드') or '—'} / {last.get('대상코드') or '—'}"),('상한가 변경',last.get('신규승인대기') or '—'),('확인 필요',last.get('확인필요') or '—'),('조회 오류',last.get('조회오류') or '—')])+'</div>',unsafe_allow_html=True)
     else: st.info('자동점검 기록이 없습니다.')
     pending=[r for r in changes if r.get('상태') in ('대기','승인') and r.get('변경ID') not in completed]
     review_count = last.get('확인필요','') if logs else ''
@@ -337,7 +337,7 @@ def render_review():
                             else: st.rerun()
         else: st.caption('OCS 미처리 변경 내역이 없습니다.')
         st.markdown('**확인 필요 품목**')
-        relevant=[r for r in details if logs and r.get('실행ID')==logs[-1].get('실행ID')]
+        relevant=[r for r in details if logs and r.get('실행ID')==logs[-1].get('실행ID') and r.get('구분') in ('확인필요','조회오류')]
         if relevant:
             st.dataframe(pd.DataFrame([{'품명':master.get(r.get('병원품목ID'),{}).get('관리품명',''),'규격':master.get(r.get('병원품목ID'),{}).get('관리규격',''),'심평원 코드':r.get('Hira_코드',''),'구분':r.get('구분',''),'사유':r.get('사유','')} for r in relevant]),hide_index=True,use_container_width=True)
         elif logs and (logs[-1].get('확인필요','0') not in ('','0') or logs[-1].get('조회오류','0') not in ('','0')): st.info('이전 점검의 상세 사유는 저장되지 않았습니다. 다음 자동점검 후 표시됩니다.')
@@ -401,6 +401,25 @@ def infer_inventory_unit(unit: str, existing_base: str = "", factor: int = 1) ->
 def normalize(s):
     s=safe_str(s).casefold().replace('㎖','ml').replace('cc','ml')
     return re.sub(r'[^a-z0-9가-힣]','',s)
+
+ALL_DEPT_TAGS = {'전부서','전체부서','모든부서','전체'}
+ALL_SPEC_TAGS = {'전규격','전체규격','모든규격'}
+
+def department_tags(value):
+    return {x.strip() for x in re.split(r'[,，;\n]', safe_str(value)) if x.strip()}
+
+def all_departments(value):
+    return bool({normalize(x) for x in department_tags(value)} & ALL_DEPT_TAGS)
+
+def item_used_in(row, names, groups=()):
+    tags=department_tags(row.get('부서명'))
+    return all_departments(row.get('부서명')) or bool(tags & (set(names)|set(groups)))
+
+def canonical_departments(values):
+    return '전부서' if all_departments(', '.join(values)) else ', '.join(values)
+
+def all_specs(value):
+    return normalize(value) in ALL_SPEC_TAGS
 
 def next_id(rows):
     numbers=[int(r['병원품목ID'][1:]) for r in rows if re.fullmatch(r'H\d+',r.get('병원품목ID',''))]
@@ -513,6 +532,7 @@ def registration_candidates(rows, selected, fields=None):
         same_ocs=bool(ocs and ocs==safe_str(row.get('OCS_수가코드')).upper())
         same_standard=bool((standard or code) and safe_str(row.get('OCS_표준코드')).upper() in {standard,code}-{''})
         same_spec=bool(spec and spec==normalize(row.get('관리규격')))
+        overlap=not same_spec and (all_specs(spec) or all_specs(row.get('관리규격')))
         same_name=bool(normalize(fields.get('관리품명')) and normalize(fields.get('관리품명'))==normalize(row.get('관리품명')))
         if same_ocs: reasons.append('동일 OCS 수가코드'); score+=100
         if same_code: reasons.append('동일 심평원 코드'); score+=70
@@ -524,6 +544,7 @@ def registration_candidates(rows, selected, fields=None):
             reasons.append('유사 품명'); score+=20
         if not reasons: continue
         if same_spec: reasons.append('관리규격 동일'); score+=12
+        elif overlap: reasons.append('전규격 포함 · 규격 범위 중복 가능'); score+=10
         elif spec and row.get('관리규격'): reasons.append('관리규격 상이')
         if official_spec and official_spec==normalize(row.get('Hira_규격')): score+=5
         if maker and maker==normalize(row.get('Hira_제조회사')): reasons.append('제조사 동일'); score+=5
@@ -563,18 +584,25 @@ def save_registration(fields, chosen, eid, pin, *, force=False, reason='', revie
     registration_master(eid,pin)
     sys.path.insert(0,str(BASE.parent))
     from hira_sync_core import fetch_code
-    live=verified_index_selection(chosen,fetch_code(chosen['mcatCd'],str(st.secrets['hira_api']['service_key']).strip()))
-    official_fields=hira_official_fields(live)
-    if not all(official_fields.get(k) for k in ('Hira_코드','Hira_품명','Hira_적용일자')):
-        raise ValueError('공식정보 필수 항목을 확인할 수 없습니다.')
-    previous=hira_official_fields(chosen)
-    if any(official_fields.get(k)!=previous.get(k) for k in ('Hira_상한금액','Hira_적용일자','Hira_종료일자','Hira_구분','Hira_단위')):
-        raise ValueError('공식정보가 변경되었습니다. 최신 공식정보 확인 후 다시 검토하세요.')
+    fields=dict(fields)
+    live={}
+    official_fields={}
+    if chosen:
+        live=verified_index_selection(chosen,fetch_code(chosen['mcatCd'],str(st.secrets['hira_api']['service_key']).strip()))
+        official_fields=hira_official_fields(live)
+        if not all(official_fields.get(k) for k in ('Hira_코드','Hira_품명','Hira_적용일자')):
+            raise ValueError('공식정보 필수 항목을 확인할 수 없습니다.')
+        previous=hira_official_fields(chosen)
+        if any(official_fields.get(k)!=previous.get(k) for k in ('Hira_상한금액','Hira_적용일자','Hira_종료일자','Hira_구분','Hira_단위')):
+            raise ValueError('공식정보가 변경되었습니다. 최신 공식정보 확인 후 다시 검토하세요.')
+    else:
+        fields['Hira_코드']=''
     headers,rows=registration_rows('Hospital_Master')
     required={'병원품목ID','관리품명','관리규격','관리단위','관리단위당수량','사용여부','Hira_코드','Hira_상한금액','OCS_수가코드','OCS_표준코드','대분류','중분류'}
     if not required.issubset(headers): raise ValueError('Hospital_Master 필수 헤더를 확인하세요.')
-    if not all(fields.get(k) for k in ('관리품명','관리규격','관리단위','OCS_수가코드')): raise ValueError('필수 입력 항목을 확인하세요.')
-    pack_details(fields,strict=True)
+    if not safe_str(fields.get('관리품명')): raise ValueError('관리품명(OCS 품명)을 입력하세요.')
+    if fields.get('관리단위'): pack_details(fields,strict=True)
+    elif str(fields.get('관리단위당수량','1'))!='1' or fields.get('재고기준단위'): raise ValueError('관리단위 없이 포장환산을 지정할 수 없습니다.')
     candidates=registration_candidates(rows,live,fields)
     if comparison_signature(candidates)!=reviewed_signature:
         raise ValueError('기존 등록품목 목록이 변경되었습니다. 비교표를 다시 확인하세요.')
@@ -594,10 +622,7 @@ def save_registration(fields, chosen, eid, pin, *, force=False, reason='', revie
     return iid
 
 
-@st.dialog('OCS 신규등록',width='large')
-def registration_dialog():
-    st.caption('심평원 공식정보 확인 → 병원 기존품목 비교 → 신규등록')
-    st.caption('실제 OCS 프로그램은 수정하지 않으며 Hospital_Master에 신규 행을 추가합니다.')
+def render_registration_search(direct=False):
     with st.form('reg_search'):
         a,b=st.columns([5,1],vertical_alignment='bottom')
         q=a.text_input('심평원 품목 검색',placeholder='품명 · 규격 · 코드 · 업체명',key='reg_query')
@@ -607,14 +632,25 @@ def registration_dialog():
         st.session_state['reg_hits']=[]
         if len(q.strip())<2: st.warning('검색어는 2글자 이상 입력하세요.')
         else:
-            data,index=load_catalog(str(CSV),CSV.stat().st_mtime_ns)
-            hits=search(data,index,q.strip())
-            st.session_state['reg_hits']=hits.head(100).to_dict('records')
-            st.session_state['reg_total']=len(hits)
+            try:
+                if direct:
+                    code=q.strip().upper()
+                    if not re.fullmatch(r'[A-Z0-9-]{4,30}',code): raise ValueError('심평원 코드 형식을 확인하세요.')
+                    today=datetime.now(KST).date().isoformat()
+                    hits=[r for r in official(code) if safe_str(r.get('mcatCd')).upper()==code and (not r.get('adtStaDd') or hira_normalized_date(r.get('adtStaDd'))<=today) and (not r.get('adtEndDd') or hira_normalized_date(r.get('adtEndDd'))>=today)]
+                    st.session_state['reg_hits']=hits[:100]
+                    st.session_state['reg_total']=len(hits)
+                else:
+                    data,index=load_catalog(str(CSV),CSV.stat().st_mtime_ns)
+                    hits=search(data,index,q.strip())
+                    st.session_state['reg_hits']=hits.head(100).to_dict('records')
+                    st.session_state['reg_total']=len(hits)
+            except ValueError as exc: st.warning(str(exc))
+            except Exception: st.error('심평원 검색에 실패했습니다. 검색 조건 또는 연결 상태를 확인하세요.')
     hits=st.session_state.get('reg_hits',[])
     if hits:
         st.caption(f"검색 결과 {st.session_state.get('reg_total',len(hits)):,}건 · 최대 100건 표시")
-        ix=st.selectbox('등록할 심평원 품목',range(len(hits)),format_func=lambda i:f"{hits[i]['mcatCd']} | {hits[i]['itmNm']} | {hits[i]['nomNm']} | {hits[i]['mnfEntpNm']}",index=0 if len(hits)==1 else None,key='reg_pick_'+__import__('hashlib').sha256(str(hits).encode()).hexdigest()[:12])
+        ix=st.selectbox('등록할 심평원 품목',range(len(hits)),format_func=lambda i:f"{hits[i].get('mcatCd','')} | {hits[i].get('itmNm','')} | {hits[i].get('nomNm','')} | {hits[i].get('mnfEntpNm','')}",index=0 if len(hits)==1 else None,key='reg_pick_'+__import__('hashlib').sha256(str(hits).encode()).hexdigest()[:12])
         if ix is not None and st.button('최신 공식정보 확인 후 적용',type='primary'):
             st.session_state.pop('reg_selected',None)
             try:
@@ -623,34 +659,59 @@ def registration_dialog():
                 st.session_state['reg_revision']=st.session_state.get('reg_revision',0)+1
             except Exception: st.error('현행 공식정보를 확정할 수 없습니다. 품명·규격·제조사 및 적용일을 확인하세요.')
     elif go: st.info('검색 결과가 없습니다.')
-    selected=st.session_state.get('reg_selected')
-    if not selected: return
-    rev=st.session_state.get('reg_revision',0)
-    def key(n): return f'reg_{rev}_{n}'
+
+def render_registration_official(selected):
     st.markdown('#### ① 심평원 최신 공식정보')
     details,source,complete=official_registration_details(selected)
     st.caption(source)
     full=detail_table([details],tuple(EXTRA))
     st.dataframe(pd.DataFrame({'항목':full.columns,'조회값':full.iloc[0].values}),hide_index=True,use_container_width=True,height=300)
     st.caption('A=50% · B=80% · E=90% · F=95% · Y=해당 · N=해당 안 됨 · 공란/미제공=미확인')
+
+@st.dialog('OCS 신규등록',width='large')
+def registration_dialog():
+    if st.secrets.get("review",{}).get("enabled",False) is not True:
+        st.info("변경관리 기능이 비활성화되어 있습니다."); return
+    st.caption('심평원 공식정보 확인 → 병원 기존품목 비교 → 신규등록')
+    st.caption('실제 OCS 프로그램은 수정하지 않으며 Hospital_Master에 신규 행을 추가합니다.')
+    a,b=st.columns([1,1.6])
+    manual=a.checkbox('심평원 코드 없는 품목 등록',key='reg_manual')
+    direct=b.checkbox('심평원 코드 직접 조회 (색인에 없는 신규품목 포함)',key='reg_direct',disabled=manual)
+    mode=(manual,direct)
+    if st.session_state.get('reg_mode')!=mode:
+        if st.session_state.get('reg_mode') is not None:
+            for k in ('reg_selected','reg_hits','reg_total'): st.session_state.pop(k,None)
+            st.session_state['reg_revision']=st.session_state.get('reg_revision',0)+1
+        st.session_state['reg_mode']=mode
+    if not manual:
+        render_registration_search(direct)
+    selected={} if manual else st.session_state.get('reg_selected')
+    if selected is None: return
+    rev=st.session_state.get('reg_revision',0)
+    def key(n): return f'reg_{rev}_{int(manual)}_{n}'
+    if not manual:
+        render_registration_official(selected)
+    else: st.caption('심평원 공식정보 없이 병원 관리품목으로 등록합니다.')
     try:
-        _,rows=registration_rows('Hospital_Master')
+        headers,rows=registration_rows('Hospital_Master')
     except Exception:
         st.error('병원 기존품목을 읽지 못했습니다. 신규등록을 중단합니다.');return
     # Inputs outside form so the comparison updates when the name/spec/code changes.
     st.markdown('#### ② 병원 등록정보 입력')
     a,b,c=st.columns(3)
     name=a.text_input('관리품명 (OCS 품명) *',key=key('name'))
-    spec=b.text_input('관리규격 *',value=selected.get('nomNm',''),key=key('spec'))
-    unit=c.text_input('관리단위 *',value=selected.get('unit') or 'EA',key=key('unit'))
+    spec=b.text_input('관리규격 (선택)',value=selected.get('nomNm',''),placeholder='예: 10ml, 전규격',key=key('spec'))
+    unit=c.text_input('관리단위 (선택)',value=selected.get('unit') or 'EA',placeholder='EA, BOX, PACK, SET 등',key=key('unit'))
+    if not unit.strip(): st.caption('관리단위 미설정 시 등록은 가능하나 신청·재고처리 전에 설정해야 합니다.')
     a,b=st.columns(2)
     factor=a.number_input('관리단위당 수량',1,100000000,1,key=key('factor'))
     base=b.text_input('재고기준단위 (선택)',key=key('base'),help='BOX/PACK은 EA로 자동 환산. 기타 복합 단위는 직접 확인하세요.')
     a,b,c=st.columns(3)
     major=a.text_input('대분류',key=key('major'));middle=b.text_input('중분류',key=key('middle'));enabled=c.selectbox('사용여부',['Y','N'],key=key('enabled'))
     a,b=st.columns(2)
-    ocs=a.text_input('OCS 수가코드 *',key=key('ocs')); standard=b.text_input('OCS 표준코드',key=key('standard'))
-    vendor=st.text_input('업체 제품명',key=key('vendor'));note=st.text_input('비고',key=key('note'));deps=st.text_input('주요 사용부서 (선택, 쉼표로 구분)',key=key('deps'))
+    ocs=a.text_input('OCS 수가코드 (선택)',key=key('ocs')); standard=b.text_input('OCS 표준코드',key=key('standard'))
+    vendor=st.text_input('업체 제품명',key=key('vendor'));note=st.text_input('비고',key=key('note'))
+    deps=canonical_departments(st.multiselect('주요 사용부서 (선택)', ['전부서']+sorted({r['부서명'] for r in registration_rows('Dept')[1] if safe_str(r.get('사용여부')).upper()!='N' and r['부서명']!='전부서'}),key=key('deps'),help='전부서 선택 시 모든 부서의 사용품목에 표시됩니다.')) if '부서명' in headers else ''
     fields={'관리품명':name.strip(),'관리규격':spec.strip(),'관리단위':unit.strip().upper(),'관리단위당수량':str(factor),'재고기준단위':base.strip(),'대분류':major.strip(),'중분류':middle.strip(),'사용여부':enabled,'OCS_수가코드':ocs.strip(),'OCS_표준코드':standard.strip(),'업체_제품명':vendor.strip(),'비고':note.strip(),'부서명':deps.strip()}
     st.markdown('#### ③ Hospital_Master 기존품목 비교')
     candidates=registration_candidates(rows,selected,fields)
@@ -667,18 +728,19 @@ def registration_dialog():
     import hashlib,json
     form_token=hashlib.sha256(json.dumps([fields,signature],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:16]
     with st.form(f'reg_save_{rev}_{form_token}'):
-        force=st.checkbox('강제등록 (유사 또는 동일 품명·규격이어도 신규 품목으로 등록)')
+        a,b=st.columns(2)
+        force=a.checkbox('강제등록 (유사 또는 동일 품명·규격이어도 신규 품목으로 등록)')
+        agree=b.checkbox('기존품목 비교 및 실제 OCS 등록정보를 확인했습니다.')
         reason=st.text_input('강제등록 사유 (강제등록 시 필수)',placeholder='예: 포장단위 상이, 별도 OCS 수가코드')
-        agree=st.checkbox('기존품목 비교 및 실제 OCS 등록정보를 확인했습니다.')
         st.caption('저장할 때만 MASTER 사번·PIN을 확인합니다.')
         a,b=st.columns(2);eid=a.text_input('MASTER 사번',max_chars=6);pin=b.text_input('PIN',type='password',max_chars=12)
         save=st.form_submit_button('신규 품목 저장',type='primary',use_container_width=True,disabled=duplicate_code)
     if save:
         try:
             if not agree: raise ValueError('중복 및 등록정보 확인에 체크하세요.')
-            fields['재고기준단위']=infer_inventory_unit(fields['관리단위'],base,int(factor))
+            fields['재고기준단위']=infer_inventory_unit(fields['관리단위'],base,int(factor)) if fields['관리단위'] else base.strip()
             iid=save_registration(fields,selected,eid.strip(),pin,force=force,reason=reason,reviewed_signature=signature)
-        except ValueError as exc: st.error(str(exc))
+        except (ValueError,PermissionError) as exc: st.error(str(exc))
         except Exception: st.error('저장 또는 공식정보 조회 실패. 재시도 전에 등록 여부를 확인하세요.')
         else:
             st.session_state['reg_notice']=f'{iid} 신규 품목 등록 완료'
@@ -758,7 +820,8 @@ if notice: st.success(notice)
 render_review()
 prefill=st.session_state.pop('reg_prefill',None)
 if new or prefill is not None:
-    for k in ('reg_selected','reg_hits','reg_total','reg_query','reg_pick'):st.session_state.pop(k,None)
+    for k in ('reg_selected','reg_hits','reg_total','reg_query','reg_pick','reg_manual','reg_direct','reg_mode'):st.session_state.pop(k,None)
+    st.session_state['reg_revision']=st.session_state.get('reg_revision',0)+1
     if prefill is not None:
         st.session_state['reg_hits']=[prefill]
         st.session_state['reg_total']=1
