@@ -1629,8 +1629,30 @@ def request_popup(user,item,dept):
 
 def render_request_popup_body(user,item,dept,*,context='main'):
     st.markdown('**'+escape(item.get('관리품명',''))+'**')
-    st.write('규격: '+item.get('관리규격',''))
     st.caption('신청부서: '+dept)
+    # Read-only hospital master details, no live API request during ordering.
+    detail_groups = [
+        [('규격','관리규격'),('품목ID','병원품목ID'),('사용부서','부서명')],
+        [('OCS 수가코드','OCS_수가코드'),('OCS 표준코드','OCS_표준코드'),('심평원 코드','Hira_코드')],
+        [('업체 제품명','업체_제품명'),('업체 규격','업체_규격'),('업체 단가','업체_단가')],
+        [('심평원 품명','Hira_품명'),('심평원 규격','Hira_규격'),('심평원 상한가','Hira_상한금액')],
+        [('급여구분','Hira_구분'),('구입처','구입처명1'),('추가 구입처','구입처명2')],
+    ]
+    details = []
+    for group in detail_groups:
+        row = {}
+        for label, field in group:
+            value = safe_str(item.get(field))
+            if value and value != '-':
+                row[label] = value
+        if row: details.append(row)
+    with st.expander('품목 상세정보 (병원 등록 기준)', expanded=True):
+        for row in details:
+            cols = st.columns(len(row), gap='small')
+            for col, (label, value) in zip(cols, row.items()):
+                col.caption(label)
+                col.text(value)
+    if not safe_str(item.get('관리규격')): st.caption('관리규격: 미등록')
     prior=[r for r in visible_request_history(user,item['병원품목ID'],department_options(user).get(dept)) if r.get('처리상태') in ('신청','승인','출고')]
     if prior:
         st.warning(f'이 품목의 미완료 신청 {len(prior):,}건이 있습니다. 중복 신청 여부를 확인하세요.')
@@ -1642,7 +1664,11 @@ def render_request_popup_body(user,item,dept,*,context='main'):
     qty=int(a.number_input(f'신청수량 ({unit})',min_value=1,max_value=100000000,step=1,value=1,key='hm_popup_qty_'+context+'_'+dept+'_'+item['병원품목ID']))
     memo=b.text_input('비고 (선택)',placeholder='긴급 요청, 사용 목적, 전달사항 등',max_chars=500,key='hm_popup_memo_'+context+'_'+dept+'_'+item['병원품목ID'])
     st.caption(f'{qty:,} {unit} = {qty*factor:,} {base}')
-    if st.button('신청 확정',type='primary',disabled=bool(st.session_state.get('preview_user')),use_container_width=True):
+    request_headers,_=load_requests()
+    missing=[k for k in ('환산수량','재고기준단위') if k not in request_headers]
+    if missing:
+        st.error('Hospital_Request 시트의 1행 마지막 빈 열에 다음 헤더를 추가한 후 데이터 동기화를 해주세요: '+', '.join(missing))
+    if st.button('신청 확정',type='primary',disabled=bool(st.session_state.get('preview_user')) or bool(missing),use_container_width=True):
         try:
             require_real_session_write()
             principal=workflow_principal(user)
@@ -2144,7 +2170,7 @@ def render_workspace(user):
     with st.container(key='hm_toolbar'):
         a,b,c=st.columns([4.2,2.8,4.4] if master else [4,3,2],vertical_alignment='bottom',gap='small')
         action=a.radio('업무 선택',actions,horizontal=True,label_visibility='collapsed',key='hm_action')
-        scope=b.radio('품목 범위',['전체 품목','담당부서 사용품목'] if master else ['담당부서 사용품목','전체 품목'],horizontal=True,label_visibility='collapsed',key='hm_scope')
+        scope=b.radio('품목 범위',['전체 품목','담당부서 사용품목'],horizontal=True,label_visibility='collapsed',key='hm_scope')
         hira=change=new=False
         if master:
             with c:
