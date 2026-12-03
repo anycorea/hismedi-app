@@ -3,6 +3,7 @@ No secrets, UI, or network request at import time.
 """
 from __future__ import annotations
 import re
+from decimal import Decimal
 import xml.etree.ElementTree as ET
 from datetime import date, datetime
 from urllib.parse import unquote
@@ -11,7 +12,7 @@ import requests
 API_URL = 'https://apis.data.go.kr/B551182/mcatInfoService1.2/getPaymentNonPaymentList1.2'
 
 def tidy(x):
-    return str(x or '').strip()
+    return '' if x is None else str(x).strip()
 
 def norm(x):
     return re.sub(r'[^a-z0-9가-힣]', '', tidy(x).lower().replace('㎖', 'ml').replace('cc', 'ml'))
@@ -49,7 +50,7 @@ def fetch_code(code, key, *, session=None, max_pages=8):
     uniq={}
     for r in records:
         if tidy(r.get('mcatCd')).upper()!=code: continue
-        key_tuple=(r.get('mcatCd'),r.get('nomNm'),r.get('itmNm'),r.get('adtStaDd'),r.get('adtEndDd'),r.get('mxUnprc'),r.get('mnfEntpNm'))
+        key_tuple=(r.get('mcatCd'),r.get('nomNm'),r.get('itmNm'),r.get('adtStaDd'),r.get('adtEndDd'),r.get('mxUnprc'),r.get('mnfEntpNm'),r.get('payTpNm'),r.get('tmcatPayTpCd'))
         uniq[key_tuple]=r
     return list(uniq.values())
 
@@ -73,11 +74,52 @@ def resolve_record(records, hospital, today=None):
         if len(matches)>1:active=matches
     return None,'동일 코드의 여러 규격 또는 적용기록: 관리자 직접 확인 필요'
 
+def coverage(*values):
+    """Use explicit labels only; undocumented numeric codes are not guessed."""
+    for value in values:
+        v=re.sub(r'\s+', '', tidy(value))
+        if v in ('비급여','비급여대상','인체조직비급여'): return 'nonpay'
+        if v in ('급여','급여대상','본인일부부담','전액본인부담','선별급여','100분의100미만본인일부부담','인체조직본인일부부담'): return 'pay'
+    return 'unknown'
+
+
+def ceiling(value):
+    raw=norm_money(value)
+    if raw in ('','-','—','–'): return 'absent',None
+    if re.fullmatch(r'\d+(?:\.\d+)?',raw):
+        amount=Decimal(raw)
+        return ('absent',None) if amount==0 else ('price',amount)
+    return 'invalid',None
+
+
+def assess_price(hospital, official):
+    """Return (status, change, reason); no automatic database updates."""
+    old_kind,old=ceiling(hospital.get('Hira_상한금액'))
+    new_kind,new=ceiling(official.get('mxUnprc'))
+    hc=coverage(hospital.get('Hira_구분'),hospital.get('_급여구분'))
+    oc=coverage(official.get('payTpNm'),official.get('kind'),official.get('tmcatPayTpCd'))
+    if old_kind=='invalid' or new_kind=='invalid':
+        return 'review',None,'병원 상한가 형식 오류' if old_kind=='invalid' else '심평원 상한가 형식 오류'
+    if hc!='unknown' and oc!='unknown' and hc!=oc:
+        return 'review',None,'급여구분 변경 확인 필요'
+    if oc=='nonpay':
+        if old_kind=='absent' and new_kind=='absent' and hc!='pay':
+            return 'skip',None,''
+        return 'review',None,'비급여 품목의 상한가 또는 급여구분 확인 필요'
+    if hc=='nonpay' and new_kind=='price':
+        return 'review',None,'비급여 품목에 공식 상한가 발생'
+    if old_kind=='price' and new_kind=='price':
+        if old==new:return 'same',None,''
+        return 'change',{'변경항목':'Hira_상한금액','기존값':tidy(hospital.get('Hira_상한금액')),
+            '신규값':format(new,'f'),'적용일자':iso_date(official.get('adtStaDd')),
+            '고시번호':tidy(official.get('ntcNo'))},''
+    if old_kind==new_kind=='absent' and hc=='nonpay' and oc=='unknown':
+        # No price on either side; not evidence of a price change. Keep in diagnostics.
+        return 'unpriced',None,'공식 급여구분 미확인 · 양쪽 상한가 없음'
+    if old_kind==new_kind=='absent' and hc=='unknown' and oc=='unknown':
+        return 'unpriced',None,'급여구분 미확인 · 양쪽 상한가 없음'
+    return 'review',None,'병원 상한가 미등록' if old_kind=='absent' else '심평원 상한가 미제공'
+
+
 def price_change(hospital, official):
-    old=norm_money(hospital.get('Hira_상한금액'))
-    new=norm_money(official.get('mxUnprc'))
-    if not new or not re.fullmatch(r'\d+(?:\.\d+)?',new):return None
-    if not old:return None  # Blank historical price is not an inferred rate change.
-    if old==new:return None
-    return {'변경항목':'Hira_상한금액','기존값':old,'신규값':new,
-            '적용일자':iso_date(official.get('adtStaDd')), '고시번호':tidy(official.get('ntcNo'))}
+    return assess_price(hospital,official)[1]

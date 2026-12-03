@@ -19,7 +19,7 @@ from gspread.exceptions import WorksheetNotFound
 from google.oauth2.service_account import Credentials
 from google.auth.transport.requests import AuthorizedSession
 from PIL import Image
-from hira_sync_core import resolve_record as hira_resolve_record, price_change as hira_price_change, iso_date as hira_iso_date, fetch_code as hira_fetch_code
+from hira_sync_core import resolve_record as hira_resolve_record, assess_price as hira_assess_price, iso_date as hira_iso_date, fetch_code as hira_fetch_code
 
 BASE_DIR = Path(__file__).resolve().parent
 LOGO_FILE = BASE_DIR / "Hismedi_logo.png"
@@ -1294,22 +1294,6 @@ HIRA_FIELD_MAP={
 def norm_price(value):
     return re.sub(r'[\s,₩원]','',safe_str(value))
 
-def hira_no_ceiling_nonpay(item, official):
-    """Skip only explicitly non-covered items without a ceiling on both sides.
-
-    Unknown coverage or malformed prices are not treated as non-covered.
-    Keep coverage transitions visible for review.
-    """
-    def nonpay(value):
-        return re.sub(r'\s+', '', safe_str(value)) in ('비급여', '비급여대상')
-    def absent(value):
-        return safe_str(value) in ('', '-', '—', '–') or bool(re.fullmatch(r'0+(?:\.0+)?', safe_str(value).replace(',', '')))
-    return (nonpay(item.get('Hira_구분'))
-            and nonpay(official.get('payTpNm') or official.get('kind'))
-            and absent(item.get('Hira_상한금액'))
-            and absent(official.get('mxUnprc')))
-
-
 def render_hira_changes():
     must_master()
     st.subheader('심평원 상한가 변경관리')
@@ -1355,14 +1339,14 @@ def render_hira_changes():
                     for item in related:
                         matched,reason=hira_resolve_record(found,item,datetime.now(KST).date())
                         if matched is None:
-                            conflicts.append({'코드':code,'공식결과수':len(found),'대상품목':item['병원품목ID'],'검토':reason})
+                            conflicts.append({'코드':code,'공식결과수':len(found),'대상품목':item['병원품목ID'],'검토':reason,'구분':'확인필요'})
                             continue
                         official=hira_official_fields(matched)
                         # The routine change check focuses on confirmed price changes.
                         # Other fields can be manually reviewed without generating mass false alarms.
-                        if hira_no_ceiling_nonpay(item,matched):
-                            continue
-                        rate=hira_price_change(item,matched)
+                        status,rate,reason=hira_assess_price(item,matched)
+                        if status in ('review','unpriced'):
+                            conflicts.append({'코드':code,'공식결과수':len(found),'대상품목':item['병원품목ID'],'검토':reason,'구분':'확인필요' if status=='review' else '참고'})
                         if not rate or 'Hira_상한금액' not in h:
                             continue
                         change.append({'병원품목ID':item['병원품목ID'],'Hira_코드':code,
@@ -1375,8 +1359,13 @@ def render_hira_changes():
             st.error(f'심평원 조회 실패: {str(exc)[:200]}')
     if 'hira_preview' in st.session_state:
         changes,conflicts=st.session_state['hira_preview']
-        st.write(f"이번 조회 {st.session_state.get('hira_checked',0)}코드 · 변경 후보 {len(changes)}건 · 공식기록 검토 {len(conflicts)}코드")
-        if conflicts:st.dataframe(pd.DataFrame(conflicts),hide_index=True,use_container_width=True)
+        reviews=[r for r in conflicts if r.get('구분')!='참고']
+        references=[r for r in conflicts if r.get('구분')=='참고']
+        st.write(f"이번 조회 {st.session_state.get('hira_checked',0)}코드 · 상한가 변경 후보 {len(changes)}건 · 확인 필요 {len(reviews)}건")
+        if reviews:st.dataframe(pd.DataFrame(reviews),hide_index=True,use_container_width=True)
+        if references:
+            with st.expander(f'참고 기록 {len(references)}건 (확인 필요 제외)'):
+                st.dataframe(pd.DataFrame(references),hide_index=True,use_container_width=True)
         failed=st.session_state.get('hira_failed',[])
         if failed:st.warning(f'API 오류 {len(failed)}코드. 재시도 전 내용을 확인하세요.');st.dataframe(pd.DataFrame(failed),hide_index=True)
         if changes:
