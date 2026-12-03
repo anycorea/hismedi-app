@@ -194,6 +194,7 @@ def pack_details(row, *, strict=False):
     silently interpreted as EA.
     """
     unit=safe_str(row.get('관리단위','')).upper().strip()
+    if strict and not unit: raise ValueError('관리단위 미설정 품목입니다. MASTER가 관리단위를 설정한 후 신청·재고처리할 수 있습니다.')
     raw=safe_str(row.get('관리단위당수량','')).strip()
     factor=posint(raw) if raw else 1
     base=infer_inventory_unit(unit, row.get('재고기준단위',''), factor)
@@ -244,6 +245,25 @@ def date_only(value):
 def normalize(s):
     s=safe_str(s).casefold().replace('㎖','ml').replace('cc','ml')
     return re.sub(r'[^a-z0-9가-힣]','',s)
+
+ALL_DEPT_TAGS = {'전부서','전체부서','모든부서','전체'}
+ALL_SPEC_TAGS = {'전규격','전체규격','모든규격'}
+
+def department_tags(value):
+    return {x.strip() for x in re.split(r'[,，;\n]', safe_str(value)) if x.strip()}
+
+def all_departments(value):
+    return bool({normalize(x) for x in department_tags(value)} & ALL_DEPT_TAGS)
+
+def item_used_in(row, names, groups=()):
+    tags=department_tags(row.get('부서명'))
+    return all_departments(row.get('부서명')) or bool(tags & (set(names)|set(groups)))
+
+def canonical_departments(values):
+    return '전부서' if all_departments(', '.join(values)) else ', '.join(values)
+
+def all_specs(value):
+    return normalize(value) in ALL_SPEC_TAGS
 
 def search_items(rows, term, only_active=True, limit=300):
     tokens=[normalize(p) for p in term.split() if normalize(p)]
@@ -677,7 +697,7 @@ def render_master_catalog(preselected=None, *, create_new=False):
         with st.form('master_edit_'+item_id):
             name=st.text_input('병원 관리품명 *', value=selected.get('관리품명',''))
             c1,c2=st.columns(2)
-            spec=c1.text_input('병원 관리규격 *', value=selected.get('관리규격',''))
+            spec=c1.text_input('병원 관리규격 (선택)', value=selected.get('관리규격',''))
             unit=c2.text_input('관리단위 *', value=unit0, help='예: EA, BOX, PACK, SET')
             factor=st.number_input('관리단위당 수량',min_value=1,max_value=100000000,
                                    value=max(1,factor_number),step=1,
@@ -703,7 +723,7 @@ def render_master_catalog(preselected=None, *, create_new=False):
                 _, dep_list=departments()
                 dep_names=[r['부서명'] for r in dep_list if active(r.get('사용여부'))]
                 prior=[x.strip() for x in selected.get('부서명','').split(',') if x.strip()]
-                dep_options=list(dict.fromkeys(dep_names + prior))
+                dep_options=list(dict.fromkeys(['전부서'] + dep_names + prior))
                 dep_assigned=st.multiselect('주요 사용부서 (비어 있어도 전체 품목검색 가능)',dep_options,default=prior)
             reason=st.text_input('수정 사유', placeholder='예: 업체 포장단위 확인')
             checked=st.checkbox('변경사항을 확인했습니다.')
@@ -712,8 +732,8 @@ def render_master_catalog(preselected=None, *, create_new=False):
             try:
                 must_master()
                 if not checked: raise ValueError('변경 확인에 체크해 주세요.')
-                if not name.strip() or not spec.strip() or not unit.strip() or not base.strip():
-                    raise ValueError('품명·규격·관리단위·재고기준단위를 입력해 주세요.')
+                if not name.strip() or not unit.strip() or not base.strip():
+                    raise ValueError('품명·관리단위·재고기준단위를 입력해 주세요.')
                 pack_details({'관리단위':unit.strip().upper(), '재고기준단위':base.strip().upper(),
                               '관리단위당수량':str(factor)}, strict=True)
                 hh, rr = sheet_data('Hospital_Master')
@@ -724,7 +744,7 @@ def render_master_catalog(preselected=None, *, create_new=False):
                         '관리단위당수량':str(factor),'대분류':major.strip(),
                         '중분류':middle.strip(),'사용여부':enabled}
                 if '재고기준단위' in hh: fields['재고기준단위']=base.strip().upper()
-                if '부서명' in hh and dep_assigned is not None:fields['부서명']=', '.join(dep_assigned)
+                if '부서명' in hh and dep_assigned is not None:fields['부서명']=canonical_departments(dep_assigned)
                 require_columns(hh,list(fields),'Hospital_Master')
                 changed={k:v for k,v in fields.items() if v!=current.get(k,'')}
                 if not changed:
@@ -852,7 +872,7 @@ def full_catalog_picker(items, key_prefix, *, caption="품목을 선택하세요
     dept_group = next((d.get('그룹명','') for d in dep_rows if d.get('부서명')==department_name),'') if department_name else ''
     def dept_match(r):
         tags={x.strip() for x in safe_str(r.get('부서명','')).split(',') if x.strip()}
-        return bool(department_name and (department_name in tags or dept_group in tags))
+        return bool(department_name and item_used_in(r,{department_name},{dept_group} if dept_group else set()))
     if department_name: found.sort(key=lambda r: not dept_match(r))
     st.caption(f'전체 {len(items):,}건 / 표시 {len(found):,}건 · 목록에서 한 행을 선택하세요.'
                + (' · ★ 해당 부서 사용이력 품목 우선' if department_name else ''))
@@ -1548,7 +1568,7 @@ def unified_item_table(items, user, department_name):
     if department_name and scope!='전체 품목':
         def used(row):
             tokens={x.strip() for x in safe_str(row.get('부서명','')).split(',') if x.strip()}
-            return department_name in tokens or (group in tokens if group else False)
+            return item_used_in(row,{department_name},{group} if group else set())
         pool=[r for r in pool if used(r)]
     st.caption(f'검색 결과 {len(pool):,} / 전체 {len(items):,}품목 · 품목 행을 클릭하면 아래에서 업무를 선택할 수 있습니다.')
     if not pool:
@@ -1896,6 +1916,7 @@ def registration_candidates(rows, selected, fields=None):
         same_ocs=bool(ocs and ocs==safe_str(row.get('OCS_수가코드')).upper())
         same_standard=bool((standard or code) and safe_str(row.get('OCS_표준코드')).upper() in {standard,code}-{''})
         same_spec=bool(spec and spec==normalize(row.get('관리규격')))
+        overlap=not same_spec and (all_specs(spec) or all_specs(row.get('관리규격')))
         same_name=bool(normalize(fields.get('관리품명')) and normalize(fields.get('관리품명'))==normalize(row.get('관리품명')))
         if same_ocs: reasons.append('동일 OCS 수가코드'); score+=100
         if same_code: reasons.append('동일 심평원 코드'); score+=70
@@ -1907,6 +1928,7 @@ def registration_candidates(rows, selected, fields=None):
             reasons.append('유사 품명'); score+=20
         if not reasons: continue
         if same_spec: reasons.append('관리규격 동일'); score+=12
+        elif overlap: reasons.append('전규격 포함 · 규격 범위 중복 가능'); score+=10
         elif spec and row.get('관리규격'): reasons.append('관리규격 상이')
         if official_spec and official_spec==normalize(row.get('Hira_규격')): score+=5
         if maker and maker==normalize(row.get('Hira_제조회사')): reasons.append('제조사 동일'); score+=5
@@ -1965,8 +1987,9 @@ def save_registration(fields, chosen, *, force=False, reason='', reviewed_signat
     headers, rows = registration_rows('Hospital_Master')
     required = {'병원품목ID','관리품명','관리규격','관리단위','관리단위당수량','사용여부','Hira_코드','Hira_상한금액','OCS_수가코드','OCS_표준코드','대분류','중분류'}
     if not required.issubset(headers): raise ValueError('Hospital_Master 필수 헤더를 확인하세요.')
-    if not all(fields.get(k) for k in ('관리품명','관리규격','관리단위','OCS_수가코드')): raise ValueError('필수 입력 항목을 확인하세요.')
-    pack_details(fields, strict=True)
+    if not safe_str(fields.get('관리품명')): raise ValueError('관리품명(OCS 품명)을 입력하세요.')
+    if fields.get('관리단위'): pack_details(fields, strict=True)
+    elif str(fields.get('관리단위당수량','1'))!='1' or fields.get('재고기준단위'): raise ValueError('관리단위 없이 포장환산을 지정할 수 없습니다.')
     candidates = registration_candidates(rows, live, fields)
     if comparison_signature(candidates)!=reviewed_signature: raise ValueError('기존 등록품목 목록이 변경되었습니다. 비교표를 다시 확인하세요.')
     if any(x[3] for x in candidates): raise ValueError('동일 OCS 수가코드가 이미 등록되어 있습니다. 신규 수가코드를 입력하세요.')
@@ -1979,11 +2002,10 @@ def save_registration(fields, chosen, *, force=False, reason='', reviewed_signat
     append_fields('Hospital_Master',fields,headers)
     return iid
 
-def render_registration_search():
+def render_registration_search(direct=False):
     with st.form('reg_search'):
         a,b=st.columns([5,1],vertical_alignment='bottom')
         q=a.text_input('심평원 품목 검색',placeholder='품명 · 규격 · 코드 · 업체명',key='reg_query')
-        direct=st.checkbox('심평원 코드 직접 조회 (색인에 없는 신규품목 포함)',key='reg_direct')
         go=b.form_submit_button('검색',type='primary',use_container_width=True)
     if go:
         st.session_state.pop('reg_selected',None)
@@ -2032,9 +2054,11 @@ def render_registration_body():
     must_master()
     st.caption('심평원 공식정보 확인 → 병원 기존품목 비교 → 신규등록')
     st.caption('실제 OCS 프로그램은 수정하지 않으며 Hospital_Master에 신규 행을 추가합니다.')
-    manual=st.checkbox('심평원 코드 없는 품목 등록',key='reg_manual')
+    a,b=st.columns([1,1.6])
+    manual=a.checkbox('심평원 코드 없는 품목 등록',key='reg_manual')
+    direct=b.checkbox('심평원 코드 직접 조회 (색인에 없는 신규품목 포함)',key='reg_direct',disabled=manual)
     if not manual:
-        render_registration_search()
+        render_registration_search(direct)
     selected={} if manual else st.session_state.get('reg_selected')
     if selected is None: return
     rev=st.session_state.get('reg_revision',0)
@@ -2050,17 +2074,18 @@ def render_registration_body():
     st.markdown('#### ② 병원 등록정보 입력')
     a,b,c=st.columns(3)
     name=a.text_input('관리품명 (OCS 품명) *',key=key('name'))
-    spec=b.text_input('관리규격 *',value=selected.get('nomNm',''),key=key('spec'))
-    unit=c.text_input('관리단위 *',value=selected.get('unit') or 'EA',key=key('unit'))
+    spec=b.text_input('관리규격 (선택)',value=selected.get('nomNm',''),placeholder='예: 10ml, 전규격',key=key('spec'))
+    unit=c.text_input('관리단위 (선택)',value=selected.get('unit') or 'EA',placeholder='EA, BOX, PACK, SET 등',key=key('unit'))
+    if not unit.strip(): st.caption('관리단위 미설정 시 등록은 가능하나 신청·재고처리 전에 설정해야 합니다.')
     a,b=st.columns(2)
     factor=a.number_input('관리단위당 수량',1,100000000,1,key=key('factor'))
     base=b.text_input('재고기준단위 (선택)',key=key('base'),help='BOX/PACK은 EA로 자동 환산. 기타 복합 단위는 직접 확인하세요.')
     a,b,c=st.columns(3)
     major=a.text_input('대분류',key=key('major'));middle=b.text_input('중분류',key=key('middle'));enabled=c.selectbox('사용여부',['Y','N'],key=key('enabled'))
     a,b=st.columns(2)
-    ocs=a.text_input('OCS 수가코드 *',key=key('ocs')); standard=b.text_input('OCS 표준코드',key=key('standard'))
+    ocs=a.text_input('OCS 수가코드 (선택)',key=key('ocs')); standard=b.text_input('OCS 표준코드',key=key('standard'))
     vendor=st.text_input('업체 제품명',key=key('vendor'));note=st.text_input('비고',key=key('note'))
-    deps=', '.join(st.multiselect('주요 사용부서 (선택)', sorted({r['부서명'] for r in departments()[1] if active(r.get('사용여부'))}),key=key('deps'))) if '부서명' in headers else ''
+    deps=canonical_departments(st.multiselect('주요 사용부서 (선택)', ['전부서']+sorted({r['부서명'] for r in departments()[1] if active(r.get('사용여부')) and r['부서명']!='전부서'}),key=key('deps'),help='전부서 선택 시 모든 부서의 사용품목에 표시됩니다.')) if '부서명' in headers else ''
     fields={'관리품명':name.strip(),'관리규격':spec.strip(),'관리단위':unit.strip().upper(),'관리단위당수량':str(factor),'재고기준단위':base.strip(),'대분류':major.strip(),'중분류':middle.strip(),'사용여부':enabled,'OCS_수가코드':ocs.strip(),'OCS_표준코드':standard.strip(),'업체_제품명':vendor.strip(),'비고':note.strip(),'부서명':deps.strip()}
     st.markdown('#### ③ Hospital_Master 기존품목 비교')
     candidates=registration_candidates(rows,selected,fields)
@@ -2077,15 +2102,16 @@ def render_registration_body():
     import hashlib,json
     form_token=hashlib.sha256(json.dumps([fields,signature],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:16]
     with st.form(f'reg_save_{rev}_{form_token}'):
-        force=st.checkbox('강제등록 (유사 또는 동일 품명·규격이어도 신규 품목으로 등록)')
+        a,b=st.columns(2)
+        force=a.checkbox('강제등록 (유사 또는 동일 품명·규격이어도 신규 품목으로 등록)')
+        agree=b.checkbox('기존품목 비교 및 실제 OCS 등록정보를 확인했습니다.')
         reason=st.text_input('강제등록 사유 (강제등록 시 필수)',placeholder='예: 포장단위 상이, 별도 OCS 수가코드')
-        agree=st.checkbox('기존품목 비교 및 실제 OCS 등록정보를 확인했습니다.')
         st.caption('현재 로그인한 MASTER 계정으로 저장합니다.')
         save=st.form_submit_button('신규 품목 저장',type='primary',use_container_width=True,disabled=duplicate_code)
     if save:
         try:
             if not agree: raise ValueError('중복 및 등록정보 확인에 체크하세요.')
-            fields['재고기준단위']=infer_inventory_unit(fields['관리단위'],base,int(factor))
+            fields['재고기준단위']=infer_inventory_unit(fields['관리단위'],base,int(factor)) if fields['관리단위'] else base.strip()
             iid=save_registration(fields,selected,force=force,reason=reason,reviewed_signature=signature)
         except (ValueError,PermissionError) as exc: st.error(str(exc))
         except Exception: st.error('저장 또는 공식정보 조회 실패. 재시도 전에 등록 여부를 확인하세요.')
@@ -2149,7 +2175,7 @@ def render_workspace(user):
     if middle!='전체':pool=[r for r in pool if r.get('중분류')==middle]
     if scope=='담당부서 사용품목' and action not in ('승인','수령확인'):
         _,dd=departments();target_names=set(deps) if dept=='전체' else {dept};groups={r['그룹명'] for r in dd if r['부서명'] in target_names and r.get('그룹명')}
-        pool=[r for r in pool if {x.strip() for x in r.get('부서명','').split(',')} & (target_names|groups)]
+        pool=[r for r in pool if item_used_in(r,target_names,groups)]
     if action in ('승인','수령확인'):
         render_requests(user,department_code=deps.get(dept),task=action,allowed_item_ids={r['병원품목ID'] for r in pool})
     else:
