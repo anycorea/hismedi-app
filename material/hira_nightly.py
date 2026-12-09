@@ -25,8 +25,10 @@ STATUS_HEADERS = [
     '점검코드', '신규승인대기', '확인필요', '조회오류', '비고',
 ]
 
-MAX_WORKERS = 5
-SOFT_TIME_LIMIT_SEC = 35 * 60  # 워크플로우 45분 제한 전에 안전하게 시트 저장 후 종료
+MAX_WORKERS = 2
+REQUEST_INTERVAL_SEC = 0.25
+MAX_RETRIES = 2
+SOFT_TIME_LIMIT_SEC = 35 * 60
 _thread_local = threading.local()
 
 
@@ -142,8 +144,16 @@ def main():
 
 
 def _fetch_worker(code: str, key: str):
-    time.sleep(0.05)  # 과도한 순간 버스트 완화
-    return fetch_code(code, key, session=get_session())
+    last_exc = None
+    for attempt in range(MAX_RETRIES + 1):
+        time.sleep(REQUEST_INTERVAL_SEC * (attempt + 1))
+        try:
+            return fetch_code(code, key, session=get_session())
+        except Exception as exc:
+            last_exc = exc
+            if attempt < MAX_RETRIES:
+                time.sleep(1.5 * (attempt + 1))
+    raise last_exc
 
 
 def check(book, key, stats, run_id):
@@ -174,8 +184,7 @@ def check(book, key, stats, run_id):
     checked = 0
     today = datetime.now(KST).date()
 
-    # 한 번에 전부 큐에 올리지 않고 배치 단위로 제출해 시간 초과 시 즉시 중단 가능하게 함
-    batch_size = MAX_WORKERS * 4
+    batch_size = MAX_WORKERS * 5
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         for start in range(0, len(items), batch_size):
             if time.monotonic() - t0 >= SOFT_TIME_LIMIT_SEC:
@@ -225,8 +234,9 @@ def check(book, key, stats, run_id):
                         prepared.append([item.get(col, '') for col in ch])
                 except Exception as exc:
                     stats['errors'] += 1
-                    failed.append(f'{code}: {type(exc).__name__}')
-                    review.append([run_id, '', code, '조회오류', type(exc).__name__])
+                    err_detail = f'{type(exc).__name__}: {exc}'
+                    failed.append(f'{code}: {err_detail}')
+                    review.append([run_id, '', code, '조회오류', err_detail[:200]])
 
             done_so_far = min(start + len(batch), len(items))
             if done_so_far % 100 < batch_size or done_so_far == len(items):
@@ -258,6 +268,7 @@ def check(book, key, stats, run_id):
     )
     print('Review count:', len(ambiguous), 'API error count:', len(failed), flush=True)
     if failed:
+        print('Sample error:', failed[0], flush=True)
         raise RuntimeError(f'{len(failed)} HIRA API checks failed; retry next run')
 
 
