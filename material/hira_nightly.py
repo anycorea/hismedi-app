@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
+import socket
 import threading
 import time
 import tomllib
@@ -34,12 +35,12 @@ STATUS_HEADERS = [
 DETAIL_HEADERS = ['실행ID', '병원품목ID', 'Hira_코드', '구분', '사유']
 
 MAX_WORKERS = 3
-REQUEST_INTERVAL_SEC = 0.2
+REQUEST_INTERVAL_SEC = 0.15
 MAX_RETRIES = 1
-REQUEST_TIMEOUT = (4, 12)
+SOCKET_TIMEOUT_SEC = 12.0
 CONSECUTIVE_ERROR_BAILOUT = 25
 MAX_ERROR_DETAIL_ROWS = 15
-SOFT_TIME_LIMIT_SEC = 18 * 60
+SOFT_TIME_LIMIT_SEC = 10 * 60
 _thread_local = threading.local()
 
 
@@ -97,31 +98,21 @@ def detail_sheet(book):
   return sheet
 
 
-def _patch_session_timeout(sess: requests.Session):
-  if getattr(sess, '_hira_timeout_patched', False):
-    return
-  orig_request = sess.request
-
-  def wrapped(method, url, **kwargs):
-    kwargs.setdefault('timeout', REQUEST_TIMEOUT)
-    return orig_request(method, url, **kwargs)
-
-  sess.request = wrapped
-  sess._hira_timeout_patched = True
-
-
 def _fetch_worker(code: str, key: str):
   sess = get_session()
-  _patch_session_timeout(sess)
   last_exc = None
   for attempt in range(MAX_RETRIES + 1):
     time.sleep(REQUEST_INTERVAL_SEC * (attempt + 1))
+    prev_timeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(SOCKET_TIMEOUT_SEC)
     try:
       return fetch_code(code, key, session=sess)
     except Exception as exc:
       last_exc = exc
       if attempt < MAX_RETRIES:
-        time.sleep(1.0 * (attempt + 1))
+        time.sleep(0.8 * (attempt + 1))
+    finally:
+      socket.setdefaulttimeout(prev_timeout)
   raise last_exc
 
 
@@ -323,7 +314,6 @@ def check(book, key, stats, run_id):
                     [run_id, hospital['병원품목ID'], code, '확인필요', reason]
                 )
             elif status == 'unpriced':
-              # '참고' 항목은 시트 비대화를 막기 위해 기본 적재에서 제외
               continue
             if not changed:
               continue
