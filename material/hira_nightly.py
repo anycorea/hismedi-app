@@ -9,7 +9,6 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
-import socket
 import threading
 import time
 import tomllib
@@ -34,13 +33,14 @@ STATUS_HEADERS = [
 ]
 DETAIL_HEADERS = ['실행ID', '병원품목ID', 'Hira_코드', '구분', '사유']
 
-MAX_WORKERS = 3
+MAX_WORKERS = 4
 REQUEST_INTERVAL_SEC = 0.15
 MAX_RETRIES = 1
-SOCKET_TIMEOUT_SEC = 12.0
+FORCED_TIMEOUT = (4, 10)
 CONSECUTIVE_ERROR_BAILOUT = 25
 MAX_ERROR_DETAIL_ROWS = 15
-SOFT_TIME_LIMIT_SEC = 10 * 60
+SOFT_TIME_LIMIT_SEC = 22 * 60
+FAILURE_ERROR_RATIO = 0.30
 _thread_local = threading.local()
 
 
@@ -48,6 +48,13 @@ def get_session() -> requests.Session:
   sess = getattr(_thread_local, 'session', None)
   if sess is None:
     sess = requests.Session()
+    orig_request = sess.request
+
+    def wrapped(method, url, **kwargs):
+      kwargs['timeout'] = FORCED_TIMEOUT
+      return orig_request(method, url, **kwargs)
+
+    sess.request = wrapped
     _thread_local.session = sess
   return sess
 
@@ -103,16 +110,12 @@ def _fetch_worker(code: str, key: str):
   last_exc = None
   for attempt in range(MAX_RETRIES + 1):
     time.sleep(REQUEST_INTERVAL_SEC * (attempt + 1))
-    prev_timeout = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(SOCKET_TIMEOUT_SEC)
     try:
       return fetch_code(code, key, session=sess)
     except Exception as exc:
       last_exc = exc
       if attempt < MAX_RETRIES:
-        time.sleep(0.8 * (attempt + 1))
-    finally:
-      socket.setdefaulttimeout(prev_timeout)
+        time.sleep(0.5 * (attempt + 1))
   raise last_exc
 
 
@@ -179,12 +182,24 @@ def main():
   note = '점검 중단'
   try:
     check(book, key, stats, run_id)
-    if stats['aborted_api']:
+    attempted = stats['checked'] + stats['errors']
+    err_ratio = (stats['errors'] / attempted) if attempted else 1.0
+
+    if stats['aborted_api'] or stats['checked'] == 0 or err_ratio >= FAILURE_ERROR_RATIO:
       state = '실패'
-      note = f"연속 API 오류로 조기 종료 ({stats['sample_error']})".strip()
-    elif stats['timed_out']:
+      note = (
+          f"API 오류 과다 ({stats['errors']}/{attempted}건,"
+          f" {stats['sample_error']})"
+      ).strip()
+      raise RuntimeError(note)
+    elif stats['timed_out'] or stats['errors'] > 0:
       state = '부분완료'
-      note = f"시간상한({SOFT_TIME_LIMIT_SEC // 60}분) 도달로 일부만 점검"
+      parts = []
+      if stats['timed_out']:
+        parts.append(f"시간상한({SOFT_TIME_LIMIT_SEC // 60}분) 도달")
+      if stats['errors'] > 0:
+        parts.append(f"일부 조회오류 {stats['errors']}건 ({stats['sample_error']})")
+      note = '; '.join(parts)
     else:
       state = '확인필요' if stats['ambiguous'] or not stats['total'] else '완료'
       note = '신규 승인대기만 등록; 확인필요는 신규/변동 품목 건수'
@@ -379,9 +394,6 @@ def check(book, key, stats, run_id):
   )
   if failed:
     print('Sample error:', failed[0], flush=True)
-    raise RuntimeError(
-        f'{len(failed)} HIRA API checks failed ({stats["sample_error"]})'
-    )
 
 
 if __name__ == '__main__':
