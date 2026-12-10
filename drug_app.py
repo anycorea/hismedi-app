@@ -282,6 +282,15 @@ if st.session_state.active_menu == "📊 진행현황":
     # 권한 설정 확인
     is_requester = (st.session_state.get("auth_req") == "7410")
     is_admin = (st.session_state.get("auth_admin") == "1452")
+
+    # 상단 안내 및 화면 초기화/새로고침 버튼 (상단 > 버튼이 안 보일 때를 대비한 빠른 복구 버튼)
+    info_col, btn_col = st.columns([4, 1])
+    with info_col:
+        st.caption("왼쪽 메뉴(`<<`)를 접은 뒤 다시 열리지 않을 때는 좌측 상단 `>` 버튼을 누르거나 우측의 [화면/캐시 초기화] 버튼을 눌러주세요.")
+    with btn_col:
+        if st.button("♻️ 화면/캐시 초기화", key="reset_screen_btn", use_container_width=True):
+            st.cache_data.clear()
+            st.rerun()
     
     if not db_df.empty:
         # 검색 기능
