@@ -1,7 +1,4 @@
-"""Nightly HIRA check: GitHub Actions -> HIRA API -> HIRA_Change pending only.
-Environment: HISMEDI_GCP_SERVICE_ACCOUNT_JSON, HISMEDI_HIRA_SERVICE_KEY,
-HISMEDI_SPREADSHEET_ID. Never auto-approve changes.
-"""
+"""Fast nightly HIRA check centered on effective-start-date (적용시작일자) changes."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -33,15 +30,18 @@ STATUS_HEADERS = [
     '점검코드', '신규승인대기', '확인필요', '조회오류', '비고',
 ]
 DETAIL_HEADERS = ['실행ID', '병원품목ID', 'Hira_코드', '구분', '사유']
+STATE_HEADERS = [
+    'Hira_코드', '적용시작일자', '상한금액', '고시번호', '최종확인일시'
+]
 
-MAX_WORKERS = 4
-REQUEST_INTERVAL_SEC = 0.15
-MAX_RETRIES = 1
-FORCED_TIMEOUT = (4, 10)
-CONSECUTIVE_ERROR_BAILOUT = 20
-MAX_ERROR_DETAIL_ROWS = 10
-SOFT_TIME_LIMIT_SEC = 15 * 60
-FAILURE_ERROR_RATIO = 0.35
+MAX_WORKERS = 6
+REQUEST_INTERVAL_SEC = 0.05
+MAX_RETRIES = 0
+FORCED_TIMEOUT = (2, 4)
+CONSECUTIVE_ERROR_BAILOUT = 8
+MAX_ERROR_DETAIL_ROWS = 5
+SOFT_TIME_LIMIT_SEC = 3 * 60
+FAILURE_ERROR_RATIO = 0.40
 _thread_local = threading.local()
 
 
@@ -88,18 +88,40 @@ def ensure_sheet(book, title: str, headers: list[str], rows: int = 1000):
   return sheet
 
 
+def _norm_date(val: str) -> str:
+  digits = re.sub(r'\D', '', str(val or ''))
+  if len(digits) == 8:
+    return f'{digits[:4]}-{digits[4:6]}-{digits[6:8]}'
+  return str(val or '').strip()
+
+
+def _extract_start_date(matched: dict) -> str:
+  for k in (
+      '적용시작일자', '적용일자', 'adtFrDd', 'startDate', 'effStartDt', 'applyDt'
+  ):
+    if k in matched and str(matched[k]).strip():
+      return _norm_date(matched[k])
+  return ''
+
+
+def _extract_price(matched: dict) -> str:
+  for k in ('상한금액', '신규상한가', 'maxAmt', 'price', 'amt'):
+    if k in matched and str(matched[k]).strip():
+      return str(matched[k]).strip()
+  return ''
+
+
+def _extract_notice(matched: dict) -> str:
+  for k in ('고시번호', 'noticeNo', 'gosiNo'):
+    if k in matched and str(matched[k]).strip():
+      return str(matched[k]).strip()
+  return ''
+
+
 def _fetch_worker(code: str, key: str):
   sess = get_session()
-  last_exc = None
-  for attempt in range(MAX_RETRIES + 1):
-    time.sleep(REQUEST_INTERVAL_SEC * (attempt + 1))
-    try:
-      return fetch_code(code, key, session=sess)
-    except Exception as exc:
-      last_exc = exc
-      if attempt < MAX_RETRIES:
-        time.sleep(0.5 * (attempt + 1))
-  raise last_exc
+  time.sleep(REQUEST_INTERVAL_SEC)
+  return fetch_code(code, key, session=sess)
 
 
 def load_credentials() -> dict:
@@ -194,7 +216,7 @@ def main():
       note = '; '.join(parts)
     else:
       state = '확인필요' if stats['ambiguous'] or not stats['total'] else '완료'
-      note = '상한가 변경 건만 대기 등록'
+      note = '적용시작일자 변동 기준 상한가 대기 등록'
   except Exception as exc:
     detail_msg = f'{type(exc).__name__}: {exc}'.strip(': ')
     note = detail_msg[:180]
@@ -233,6 +255,19 @@ def check(book, key, stats, run_id):
   if not all(k in ch for k in NEEDED):
     raise ValueError('HIRA_Change schema mismatch')
 
+  state_ws = ensure_sheet(book, 'HIRA_Price_State', STATE_HEADERS)
+  state_vals = state_ws.get_all_values()
+  prev_state = {}
+  if len(state_vals) > 1:
+    for r in state_vals[1:]:
+      if r and str(r[0]).strip():
+        c = str(r[0]).strip().upper()
+        prev_state[c] = {
+            '적용시작일자': _norm_date(r[1] if len(r) > 1 else ''),
+            '상한금액': str(r[2]).strip() if len(r) > 2 else '',
+            '고시번호': str(r[3]).strip() if len(r) > 3 else '',
+        }
+
   detail_ws = ensure_sheet(book, 'HIRA_Check_Detail', DETAIL_HEADERS)
   _, existing_details = read_rows(detail_ws)
   seen_review_keys = {
@@ -259,7 +294,8 @@ def check(book, key, stats, run_id):
   items = sorted(by_code.items())
   stats['total'] = len(items)
   print(
-      f'Loaded {len(items)} active HIRA codes (workers={MAX_WORKERS})',
+      f'Loaded {len(items)} active HIRA codes (workers={MAX_WORKERS},'
+      ' mode=start-date-first)',
       flush=True,
   )
 
@@ -272,6 +308,7 @@ def check(book, key, stats, run_id):
   error_detail_added = 0
   consecutive_errors = 0
   checked = 0
+  now_iso = datetime.now(KST).isoformat(timespec='seconds')
   today = datetime.now(KST).date()
 
   batch_size = MAX_WORKERS * 4
@@ -300,6 +337,7 @@ def check(book, key, stats, run_id):
           checked += 1
           stats['checked'] = checked
 
+          sample_matched = None
           for hospital in rows:
             matched, reason = resolve_record(official, hospital, today)
             if not matched:
@@ -313,6 +351,14 @@ def check(book, key, stats, run_id):
                 )
               continue
 
+            if sample_matched is None:
+              sample_matched = matched
+
+            new_start_dt = _extract_start_date(matched)
+            prev_row = prev_state.get(code, {})
+            prev_start_dt = prev_row.get('적용시작일자', '')
+
+            # 적용시작일자가 바뀌지 않았고 기존 상한가도 일치하면 스킵
             status, changed, reason = assess_price(hospital, matched)
             if status == 'review':
               stats['ambiguous'] += 1
@@ -327,6 +373,10 @@ def check(book, key, stats, run_id):
             if status == 'unpriced' or not changed:
               continue
 
+            # 적용시작일자가 새로 갱신되었거나 기존에 없던 변동만 반영
+            if prev_start_dt and new_start_dt and new_start_dt == prev_start_dt:
+              continue
+
             key_tuple = (
                 hospital['병원품목ID'],
                 changed.get('변경항목', ''),
@@ -338,15 +388,26 @@ def check(book, key, stats, run_id):
 
             item = {
                 '변경ID': uuid.uuid4().hex,
-                '발견일시': datetime.now(KST).isoformat(timespec='seconds'),
+                '발견일시': now_iso,
                 '병원품목ID': hospital['병원품목ID'],
                 'Hira_코드': code,
                 **changed,
                 '상태': '대기',
-                '출처': '심평원 OpenAPI / GitHub Actions',
-                '비고': '상한가 자동점검',
+                '출처': '심평원 OpenAPI / 적용시작일자 기준',
+                '비고': (
+                    f'적용시작일자 변동 ({prev_start_dt or "초기"} ->'
+                    f' {new_start_dt or "미기재"})'
+                ),
             }
             prepared.append([item.get(col, '') for col in ch])
+
+          if sample_matched is not None:
+            prev_state[code] = {
+                '적용시작일자': _extract_start_date(sample_matched),
+                '상한금액': _extract_price(sample_matched),
+                '고시번호': _extract_notice(sample_matched),
+                '최종확인일시': now_iso,
+            }
 
         except Exception as exc:
           stats['errors'] += 1
@@ -376,6 +437,25 @@ def check(book, key, stats, run_id):
             flush=True,
         )
         break
+
+  if prev_state:
+    state_rows = [
+        [
+            c,
+            info.get('적용시작일자', ''),
+            info.get('상한금액', ''),
+            info.get('고시번호', ''),
+            info.get('최종확인일시', now_iso),
+        ]
+        for c, info in sorted(prev_state.items())
+    ]
+    end_col = chr(ord('A') + len(STATE_HEADERS) - 1)
+    state_ws.clear()
+    state_ws.update(
+        range_name=f'A1:{end_col}{len(state_rows) + 1}',
+        values=[STATE_HEADERS, *state_rows],
+        value_input_option='RAW',
+    )
 
   if detail_to_append:
     detail_ws.append_rows(detail_to_append, value_input_option='RAW')
