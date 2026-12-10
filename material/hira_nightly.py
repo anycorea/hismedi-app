@@ -30,7 +30,11 @@ STATUS_HEADERS = [
     '실행ID', '시작일시', '종료일시', '상태', '대상코드',
     '점검코드', '신규승인대기', '확인필요', '조회오류', '비고',
 ]
-DETAIL_HEADERS = ['실행ID', '병원품목ID', 'Hira_코드', '구분', '사유']
+DETAIL_HEADERS = [
+    '실행ID', '병원품목ID', 'Hira_코드', '구분', '사유',
+    '확인여부', '확인일시', '확인자',
+]
+CONFIRMED_VALUES = {'확인완료', '완료', 'Y', 'YES', 'TRUE', '1'}
 
 DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.readonly'
 SHEETS_SCOPE = 'https://www.googleapis.com/auth/spreadsheets'
@@ -371,15 +375,27 @@ def main():
         if r.get('상태') == '대기'
     }
     _, existing_details = read_rows(detail_ws)
-    seen_reviews = {
+
+    confirmed_review_keys = {
         (
-            r.get('병원품목ID', ''),
-            r.get('Hira_코드', ''),
-            r.get('구분', ''),
-            r.get('사유', ''),
+            str(r.get('병원품목ID', '')).strip(),
+            _norm_code(r.get('Hira_코드', '')),
+            str(r.get('사유', '')).strip(),
         )
         for r in existing_details
-        if r.get('구분') == '확인필요'
+        if str(r.get('구분', '')).strip() == '확인필요'
+        and str(r.get('확인여부', '')).strip().upper() in CONFIRMED_VALUES
+    }
+
+    seen_reviews = {
+        (
+            str(r.get('병원품목ID', '')).strip(),
+            _norm_code(r.get('Hira_코드', '')),
+            str(r.get('구분', '')).strip(),
+            str(r.get('사유', '')).strip(),
+        )
+        for r in existing_details
+        if str(r.get('구분', '')).strip() == '확인필요'
     }
 
     prepared = []
@@ -427,12 +443,15 @@ def main():
             reasons.append(f'{cat} 적용일자 변경({d_info["prev_date"]} -> {d_info["curr_date"]})')
           reason_str = ' / '.join(reasons)
           for hosp in rows:
+            hosp_id = str(hosp.get('병원품목ID', '')).strip()
+            if (hosp_id, code, reason_str) in confirmed_review_keys:
+              continue
             stats['ambiguous'] += 1
-            rk = (hosp['병원품목ID'], code, '확인필요', reason_str)
+            rk = (hosp_id, code, '확인필요', reason_str)
             if rk not in seen_reviews:
               seen_reviews.add(rk)
               detail_to_append.append(
-                  [run_id, hosp['병원품목ID'], code, '확인필요', reason_str]
+                  [run_id, hosp_id, code, '확인필요', reason_str, '', '', '']
               )
 
     if detail_to_append:
