@@ -223,6 +223,47 @@ def reset_page():
 # OCS completion is an independent audit record, not a hospital DB approval.
 OCS_HEADERS=['변경ID','처리일시','처리자','병원품목ID','Hira_코드','기존값','신규값','적용일자']
 
+DETAIL_CONFIRM_HEADERS = ['실행ID', '병원품목ID', 'Hira_코드', '구분', '사유', '확인여부', '확인일시', '확인자']
+DETAIL_CONFIRMED_SET = {'확인완료', '완료', 'Y', 'YES', 'TRUE', '1'}
+
+def detail_confirm(target_row_index: int, expected_item_id: str, expected_code: str, expected_reason: str, confirmer: str):
+    review_rows.clear()
+    if not confirmer.strip():
+        raise ValueError('확인자 이름을 입력하세요.')
+    ws_detail = review_book().worksheet('HIRA_Check_Detail')
+    vals = ws_detail.get_all_values()
+    if not vals:
+        raise ValueError('HIRA_Check_Detail 시트가 비어 있습니다.')
+    headers = [str(h).strip() for h in vals[0]]
+    required = ('구분', '사유', '확인여부', '확인일시', '확인자')
+    if any(col not in headers for col in required):
+        raise ValueError('HIRA_Check_Detail에 확인여부·확인일시·확인자 컬럼이 없습니다.')
+    if target_row_index < 2 or target_row_index > len(vals):
+        raise ValueError('대상 행 위치가 변경되었습니다. 다시 조회하세요.')
+    row_vals = vals[target_row_index - 1]
+    rec = {h: (str(row_vals[i]).strip() if i < len(row_vals) else '') for i, h in enumerate(headers) if h}
+    if (
+        rec.get('구분', '') != '확인필요'
+        or rec.get('병원품목ID', '') != expected_item_id
+        or rec.get('Hira_코드', '').strip().upper() != expected_code.strip().upper()
+        or rec.get('사유', '') != expected_reason
+    ):
+        raise ValueError('대상 항목 정보가 변경되었습니다. 다시 조회하세요.')
+    if rec.get('확인여부', '').strip().upper() in DETAIL_CONFIRMED_SET:
+        return
+    stamp = datetime.now(KST).isoformat(timespec='seconds')
+    updates = []
+    for col_name, val in (('확인여부', '확인완료'), ('확인일시', stamp), ('확인자', confirmer.strip())):
+        col_idx = headers.index(col_name) + 1
+        col_letters = ''
+        n = col_idx
+        while n:
+            n, rem = divmod(n - 1, 26)
+            col_letters = chr(65 + rem) + col_letters
+        updates.append({'range': f'{col_letters}{target_row_index}', 'values': [[val]]})
+    ws_detail.batch_update(updates, value_input_option='RAW')
+    review_rows.clear()
+
 @st.cache_resource(show_spinner=False)
 def review_book():
     import gspread
@@ -336,12 +377,63 @@ def render_review():
                             except Exception: st.error('처리 기록 저장 또는 공식정보 조회 실패. 다시 확인하세요.')
                             else: st.rerun()
         else: st.caption('OCS 미처리 변경 내역이 없습니다.')
-        st.markdown('**확인 필요 품목**')
-        relevant=[r for r in details if logs and r.get('실행ID')==logs[-1].get('실행ID') and r.get('구분') in ('확인필요','조회오류')]
-        if relevant:
-            st.dataframe(pd.DataFrame([{'품명':master.get(r.get('병원품목ID'),{}).get('관리품명',''),'규격':master.get(r.get('병원품목ID'),{}).get('관리규격',''),'심평원 코드':r.get('Hira_코드',''),'구분':r.get('구분',''),'사유':r.get('사유','')} for r in relevant]),hide_index=True,use_container_width=True)
-        elif logs and (logs[-1].get('확인필요','0') not in ('','0') or logs[-1].get('조회오류','0') not in ('','0')): st.info('이전 점검의 상세 사유는 저장되지 않았습니다. 다음 자동점검 후 표시됩니다.')
-        else: st.caption('확인 필요 상세 기록 없음')
+        st.markdown('**확인 필요 품목 (미확인)**')
+        raw_detail_vals = review_book().worksheet('HIRA_Check_Detail').get_all_values()
+        d_headers = [str(h).strip() for h in raw_detail_vals[0]] if raw_detail_vals else []
+        unconfirmed_items = []
+        for idx, r_vals in enumerate(raw_detail_vals[1:], start=2):
+            if not any(str(x).strip() for x in r_vals):
+                continue
+            item = {h: (str(r_vals[i]).strip() if i < len(r_vals) else '') for i, h in enumerate(d_headers) if h}
+            if item.get('구분') == '확인필요' and item.get('확인여부', '').strip().upper() not in DETAIL_CONFIRMED_SET:
+                item['_row'] = idx
+                unconfirmed_items.append(item)
+        if unconfirmed_items:
+            st.dataframe(
+                pd.DataFrame([
+                    {
+                        '품명': master.get(r.get('병원품목ID'), {}).get('관리품명', ''),
+                        '규격': master.get(r.get('병원품목ID'), {}).get('관리규격', ''),
+                        '병원품목ID': r.get('병원품목ID', ''),
+                        '심평원 코드': r.get('Hira_코드', ''),
+                        '사유': r.get('사유', ''),
+                    }
+                    for r in unconfirmed_items
+                ]),
+                hide_index=True,
+                use_container_width=True,
+            )
+            pick_idx = st.selectbox(
+                '확인완료 처리할 항목 선택',
+                range(len(unconfirmed_items)),
+                format_func=lambda j: f"{unconfirmed_items[j].get('병원품목ID', '')} | {unconfirmed_items[j].get('Hira_코드', '')} | {unconfirmed_items[j].get('사유', '')}",
+                key='detail_confirm_pick',
+            )
+            chosen_d = unconfirmed_items[pick_idx]
+            with st.form(f"detail_confirm_form_{chosen_d['_row']}"):
+                confirmer = st.text_input('확인자 이름 (본인 입력)')
+                checked_d = st.checkbox('해당 내역을 확인했으며 다음 자동점검부터 미확인 대상에서 제외합니다.')
+                if st.form_submit_button('확인완료 저장', type='primary'):
+                    if not checked_d:
+                        st.warning('확인 체크박스를 선택하세요.')
+                    else:
+                        try:
+                            detail_confirm(
+                                chosen_d['_row'],
+                                chosen_d.get('병원품목ID', ''),
+                                chosen_d.get('Hira_코드', ''),
+                                chosen_d.get('사유', ''),
+                                confirmer,
+                            )
+                        except ValueError as exc:
+                            st.error(str(exc))
+                        except Exception:
+                            st.error('확인완료 저장 중 오류가 발생했습니다.')
+                        else:
+                            st.success('확인완료가 기록되었습니다.')
+                            st.rerun()
+        else:
+            st.caption('미확인 확인필요 항목이 없습니다.')
         st.caption('OCS 수정완료와 material의 병원 DB 승인은 별도입니다. 동일 변경ID는 OCS 미처리 목록에서 제외됩니다.')
     with st.expander(f'OCS 처리이력 · {len(completed):,}건', expanded=False):
         by_id={r.get('변경ID'):r for r in changes}
