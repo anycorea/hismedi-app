@@ -5,12 +5,17 @@ from google.oauth2.service_account import Credentials
 from datetime import datetime
 
 # --- 1. 페이지 설정 및 디자인 ---
-st.set_page_config(page_title="HISMEDI Drug Service", layout="wide")
+st.set_page_config(
+    page_title="HISMEDI Drug Service",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
 
 st.markdown("""
     <style>
     .block-container { padding-top: 1.5rem !important; background-color: #ffffff !important; }
-    [data-testid="stHeader"] { display: none; }
+    [data-testid="stHeader"] { background-color: transparent !important; }
+    [data-testid="stToolbar"] { display: none; }
     .sidebar-title { font-size: 1.4rem; font-weight: 800; color: #1E3A8A; margin-bottom: 5px; }
     
     /* --- 모던 대시보드 네비게이션 스타일 --- */
@@ -311,8 +316,7 @@ if st.session_state.active_menu == "📊 진행현황":
         ]
         
         all_existing = edit_df_view.columns.tolist()
-        final_order = [c for c in core_fields if c in all_existing] + \
-                      [c for c in extra_fields if c in all_existing and c not in core_fields]
+        final_order = [c for c in core_fields if c in all_existing] +                       [c for c in extra_fields if c in all_existing and c not in core_fields]
         
         remains = [c for c in all_existing if c not in final_order and c != 'sheet_row']
         edit_df_view = edit_df_view[final_order + remains + ['sheet_row']]
