@@ -11,16 +11,16 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
-      - run: python -m pip install 'gspread>=6,<7' 'google-auth>=2,<3' 'requests>=2,<3'
-      - name: Compare hospital codes with official HIRA prices
+      - run: python -m pip install 'gspread>=6,<7' 'google-auth>=2,<3' 'openpyxl>=3.1,<4'
+      - name: Compare hospital codes with official HIRA drive files
         env:
           HISMEDI_GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.HISMEDI_GCP_SERVICE_ACCOUNT_JSON }}
-          HISMEDI_HIRA_SERVICE_KEY: ${{ secrets.HISMEDI_HIRA_SERVICE_KEY }}
           HISMEDI_SPREADSHEET_ID: ${{ secrets.HISMEDI_SPREADSHEET_ID }}
+          HISMEDI_HIRA_DRIVE_FOLDER_ID: ${{ secrets.HISMEDI_HIRA_DRIVE_FOLDER_ID }}
         run: python -m material.hira_nightly
