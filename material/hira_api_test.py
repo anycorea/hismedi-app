@@ -434,6 +434,60 @@ def render_review():
                             st.rerun()
         else:
             st.caption('미확인 확인필요 항목이 없습니다.')
+
+        st.markdown('**확인완료 이력**')
+        confirmed_items = []
+        for idx, r_vals in enumerate(raw_detail_vals[1:], start=2):
+            if not any(str(x).strip() for x in r_vals):
+                continue
+            item = {h: (str(r_vals[i]).strip() if i < len(r_vals) else '') for i, h in enumerate(d_headers) if h}
+            if item.get('확인여부', '').strip().upper() in DETAIL_CONFIRMED_SET:
+                confirmed_items.append(item)
+        if confirmed_items:
+            period_choice = st.selectbox(
+                '확인완료 이력 조회 기간',
+                ['최근 7일', '최근 30일', '전체'],
+                index=0,
+                key='detail_confirmed_period',
+            )
+            cutoff_days = {'최근 7일': 7, '최근 30일': 30}.get(period_choice)
+            filtered_confirmed = []
+            for item in confirmed_items:
+                stamp_str = item.get('확인일시', '').strip()
+                if cutoff_days is not None:
+                    try:
+                        dt = datetime.fromisoformat(stamp_str)
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=KST)
+                        if (datetime.now(KST) - dt).total_seconds() > cutoff_days * 86400:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                filtered_confirmed.append(item)
+            filtered_confirmed.sort(key=lambda x: x.get('확인일시', ''), reverse=True)
+            if filtered_confirmed:
+                st.dataframe(
+                    pd.DataFrame([
+                        {
+                            '확인일시': r.get('확인일시', ''),
+                            '확인자': r.get('확인자', ''),
+                            '품목ID': r.get('병원품목ID', ''),
+                            '품명': master.get(r.get('병원품목ID'), {}).get('관리품명', ''),
+                            '규격': master.get(r.get('병원품목ID'), {}).get('관리규격', ''),
+                            '심평원 코드': r.get('Hira_코드', ''),
+                            '구분': r.get('구분', ''),
+                            '사유': r.get('사유', ''),
+                        }
+                        for r in filtered_confirmed
+                    ]),
+                    hide_index=True,
+                    use_container_width=True,
+                )
+            else:
+                st.caption(f'{period_choice} 내 확인완료 이력이 없습니다.')
+        else:
+            st.caption('확인완료 이력이 없습니다.')
+
         st.caption('OCS 수정완료와 material의 병원 DB 승인은 별도입니다. 동일 변경ID는 OCS 미처리 목록에서 제외됩니다.')
     with st.expander(f'OCS 처리이력 · {len(completed):,}건', expanded=False):
         by_id={r.get('변경ID'):r for r in changes}
