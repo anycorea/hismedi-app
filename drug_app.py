@@ -79,6 +79,10 @@ st.markdown("""
     </style>
     """, unsafe_allow_html=True)
 
+# --- 기본 신청자/처리자 목록 ---
+DEFAULT_USERS = ["김영국", "허은아", "조균행", "한승주", "강수희", "정선주", "이소영", "변혜진"]
+DEFAULT_PROCESSORS = ["한승주 팀장", "강수희 대리", "정선주", "이소영 대리", "변혜진 주임"]
+
 # --- 2. 데이터 처리 함수 ---
 @st.cache_resource
 def get_spreadsheet():
@@ -89,6 +93,56 @@ def get_spreadsheet():
     except Exception as e:
         st.error(f"구글 시트 연결 오류: {e}")
         return None
+
+def load_staff_config():
+    """구글 시트 'Staff_Config' 시트에서 신청자/처리자 목록을 불러옵니다. 시트가 없으면 기본값 반환."""
+    users = list(DEFAULT_USERS)
+    processors = list(DEFAULT_PROCESSORS)
+    try:
+        ss = get_spreadsheet()
+        if ss:
+            try:
+                ws = ss.worksheet("Staff_Config")
+                records = ws.get_all_records()
+                if records:
+                    u_list = [str(r.get("신청자", "")).strip() for r in records if str(r.get("신청자", "")).strip()]
+                    p_list = [str(r.get("처리자", "")).strip() for r in records if str(r.get("처리자", "")).strip()]
+                    if u_list:
+                        users = list(dict.fromkeys(u_list))
+                    if p_list:
+                        processors = list(dict.fromkeys(p_list))
+            except gspread.WorksheetNotFound:
+                pass
+    except Exception:
+        pass
+    return users, processors
+
+def save_staff_config(users, processors):
+    """신청자/처리자 목록을 구글 시트 'Staff_Config'에 저장합니다. 시트가 없으면 자동 생성합니다."""
+    ss = get_spreadsheet()
+    if not ss:
+        return False, "구글 시트 연결에 실패했습니다."
+    try:
+        try:
+            ws = ss.worksheet("Staff_Config")
+        except gspread.WorksheetNotFound:
+            ws = ss.add_worksheet(title="Staff_Config", rows=200, cols=5)
+
+        clean_users = [u.strip() for u in users if str(u).strip()]
+        clean_procs = [p.strip() for p in processors if str(p).strip()]
+        max_len = max(len(clean_users), len(clean_procs), 1)
+
+        rows = [["신청자", "처리자"]]
+        for i in range(max_len):
+            u_val = clean_users[i] if i < len(clean_users) else ""
+            p_val = clean_procs[i] if i < len(clean_procs) else ""
+            rows.append([u_val, p_val])
+
+        ws.clear()
+        ws.update("A1", rows, value_input_option="RAW")
+        return True, "저장되었습니다."
+    except Exception as e:
+        return False, str(e)
 
 @st.cache_data(ttl=60)
 def load_master_data():
@@ -135,10 +189,16 @@ def load_db_data():
 master_df = load_master_data()
 
 # --- 3. 옵션 리스트 ---
-OP_USERS = ["", "김영국", "허은아", "조균행", "한승주", "강수희", "정선주", "이소영", "변혜진", "직접 입력"] # 신청자 리스트 추가
+loaded_users, loaded_processors = load_staff_config()
+if "staff_users" not in st.session_state:
+    st.session_state.staff_users = loaded_users
+if "staff_processors" not in st.session_state:
+    st.session_state.staff_processors = loaded_processors
+
+OP_USERS = [""] + st.session_state.staff_users + ["직접 입력"]
 OP_INSIDE_OUT = ["원내", "원외", "원내/외"]
 OP_STATUS = ["🔴신청완료", "🟡처리중", "🟢처리완료"]
-OP_PROCESSORS = ["", "한승주 팀장", "강수희 대리", "정선주", "이소영 대리", "변혜진 주임"]
+OP_PROCESSORS = [""] + st.session_state.staff_processors
 OP_DEPT = ["내과", "신장내과", "소아청소년과", "외과", "정형외과", "신경외과", "비뇨의학과", "산부인과", "이비인후과", "가정의학과", "마취통증의학과", "영상의학과"]
 OP_STOP_REASON = ["생산중단", "품절", "대체 약제로 변경 예정", "회수약품", "제조사 변경", "EDI 코드 삭제", "유통기한 만료", "기타"]
 OP_CHANGE_CONTENT = ["급여코드 삭제", "상한가 인하", "상한가 인상"]
@@ -168,6 +228,8 @@ def check_auth_auto():
 with st.sidebar:
     st.markdown('<p class="sidebar-title">HISMEDI † Drug Service</p>', unsafe_allow_html=True)
     if st.button("🔄 새로고침", use_container_width=True):
+        st.session_state.pop("staff_users", None)
+        st.session_state.pop("staff_processors", None)
         st.cache_data.clear()
         st.rerun()
     st.divider()
@@ -192,6 +254,7 @@ with st.sidebar:
     if col5.button("단가인하▼"): set_menu("단가인하▼")
     if col6.button("단가인상▲"): set_menu("단가인상▲")
     if st.button("📝 거래명세표요청", use_container_width=True): set_menu("거래명세표요청")
+    if st.button("👥 신청자/처리자 관리", use_container_width=True): set_menu("👥 신청자/처리자 관리")
 
 # --- 6. 헬퍼 함수 ---
 def get_drug_info(edi_code):
@@ -274,8 +337,82 @@ with t_col4:
 
 # --- 8. 메인 컨텐츠 영역 ---
 
+# [0] 신청자 / 처리자 간편 관리
+if st.session_state.active_menu == "👥 신청자/처리자 관리":
+    st.markdown('<div class="section-header">👥 신청자 및 처리자 간편 추가 / 삭제</div>', unsafe_allow_html=True)
+    st.caption("추가하거나 삭제한 명단은 앱에 즉시 반영되며, [구글 시트에 저장]을 누르면 Staff_Config 시트에도 함께 저장됩니다.")
+
+    col_u, col_p = st.columns(2)
+
+    with col_u:
+        st.subheader("신청자 명단 관리")
+        new_user = st.text_input("새 신청자 이름 입력", placeholder="예: 홍길동", key="add_user_input")
+        if st.button("➕ 신청자 추가", key="btn_add_user", use_container_width=True):
+            name = new_user.strip()
+            if not name:
+                st.warning("추가할 신청자 이름을 입력해주세요.")
+            elif name in st.session_state.staff_users:
+                st.info(f"'{name}'님은 이미 신청자 목록에 있습니다.")
+            else:
+                st.session_state.staff_users.append(name)
+                st.success(f"신청자 '{name}' 추가 완료!")
+                st.rerun()
+
+        if st.session_state.staff_users:
+            del_user = st.selectbox("삭제할 신청자 선택", options=[""] + st.session_state.staff_users, key="del_user_select")
+            if st.button("🗑️ 선택 신청자 삭제", key="btn_del_user", use_container_width=True):
+                if del_user:
+                    st.session_state.staff_users.remove(del_user)
+                    st.success(f"신청자 '{del_user}' 삭제 완료!")
+                    st.rerun()
+                else:
+                    st.warning("삭제할 신청자를 선택해주세요.")
+        st.markdown("**현재 신청자 목록:** " + (", ".join(st.session_state.staff_users) if st.session_state.staff_users else "없음"))
+
+    with col_p:
+        st.subheader("처리자 명단 관리")
+        new_proc = st.text_input("새 처리자 이름/직급 입력", placeholder="예: 김담당 주임", key="add_proc_input")
+        if st.button("➕ 처리자 추가", key="btn_add_proc", use_container_width=True):
+            pname = new_proc.strip()
+            if not pname:
+                st.warning("추가할 처리자 이름/직급을 입력해주세요.")
+            elif pname in st.session_state.staff_processors:
+                st.info(f"'{pname}'님은 이미 처리자 목록에 있습니다.")
+            else:
+                st.session_state.staff_processors.append(pname)
+                st.success(f"처리자 '{pname}' 추가 완료!")
+                st.rerun()
+
+        if st.session_state.staff_processors:
+            del_proc = st.selectbox("삭제할 처리자 선택", options=[""] + st.session_state.staff_processors, key="del_proc_select")
+            if st.button("🗑️ 선택 처리자 삭제", key="btn_del_proc", use_container_width=True):
+                if del_proc:
+                    st.session_state.staff_processors.remove(del_proc)
+                    st.success(f"처리자 '{del_proc}' 삭제 완료!")
+                    st.rerun()
+                else:
+                    st.warning("삭제할 처리자를 선택해주세요.")
+        st.markdown("**현재 처리자 목록:** " + (", ".join(st.session_state.staff_processors) if st.session_state.staff_processors else "없음"))
+
+    st.divider()
+    s_col1, s_col2 = st.columns(2)
+    with s_col1:
+        if st.button("💾 구글 시트(Staff_Config)에 명단 저장", key="btn_save_staff", use_container_width=True):
+            ok, msg = save_staff_config(st.session_state.staff_users, st.session_state.staff_processors)
+            if ok:
+                st.cache_data.clear()
+                st.success("✅ 구글 시트에 신청자/처리자 명단이 저장되었습니다!")
+            else:
+                st.error(f"❌ 저장 실패: {msg}")
+    with s_col2:
+        if st.button("↩️ 기본 명단으로 되돌리기", key="btn_reset_staff", use_container_width=True):
+            st.session_state.staff_users = list(DEFAULT_USERS)
+            st.session_state.staff_processors = list(DEFAULT_PROCESSORS)
+            st.success("기본 명단으로 복원되었습니다.")
+            st.rerun()
+
 # [1] 진행현황 (위에서 수정된 내용 유지)
-if st.session_state.active_menu == "📊 진행현황":
+elif st.session_state.active_menu == "📊 진행현황":
     st.markdown('<div class="section-header">📊 통합 신청 및 처리 현황</div>', unsafe_allow_html=True)
     db_df = load_db_data()
     
