@@ -280,7 +280,15 @@ def review_rows(name, optional=False):
         if optional: return []
         raise
     if not vals: return []
-    return [dict(zip(vals[0],row+['']*max(0,len(vals[0])-len(row)))) for row in vals[1:] if any(row)]
+    headers=[str(h).strip() for h in vals[0]]
+    out=[]
+    for idx,row in enumerate(vals[1:],start=2):
+        if not any(str(x).strip() for x in row):
+            continue
+        item={h:(str(row[i]).strip() if i<len(row) else '') for i,h in enumerate(headers) if h}
+        item['_row']=idx
+        out.append(item)
+    return out
 
 def review_metric(col,label,value):
     from html import escape
@@ -378,16 +386,12 @@ def render_review():
                             else: st.rerun()
         else: st.caption('OCS 미처리 변경 내역이 없습니다.')
         st.markdown('**확인 필요 품목 (미확인)**')
-        raw_detail_vals = review_book().worksheet('HIRA_Check_Detail').get_all_values()
-        d_headers = [str(h).strip() for h in raw_detail_vals[0]] if raw_detail_vals else []
-        unconfirmed_items = []
-        for idx, r_vals in enumerate(raw_detail_vals[1:], start=2):
-            if not any(str(x).strip() for x in r_vals):
-                continue
-            item = {h: (str(r_vals[i]).strip() if i < len(r_vals) else '') for i, h in enumerate(d_headers) if h}
-            if item.get('구분') == '확인필요' and item.get('확인여부', '').strip().upper() not in DETAIL_CONFIRMED_SET:
-                item['_row'] = idx
-                unconfirmed_items.append(item)
+        unconfirmed_items = [
+            dict(item)
+            for item in details
+            if item.get('구분') == '확인필요'
+            and item.get('확인여부', '').strip().upper() not in DETAIL_CONFIRMED_SET
+        ]
         if unconfirmed_items:
             st.dataframe(
                 pd.DataFrame([
@@ -436,13 +440,11 @@ def render_review():
             st.caption('미확인 확인필요 항목이 없습니다.')
 
         st.markdown('**확인완료 이력**')
-        confirmed_items = []
-        for idx, r_vals in enumerate(raw_detail_vals[1:], start=2):
-            if not any(str(x).strip() for x in r_vals):
-                continue
-            item = {h: (str(r_vals[i]).strip() if i < len(r_vals) else '') for i, h in enumerate(d_headers) if h}
-            if item.get('확인여부', '').strip().upper() in DETAIL_CONFIRMED_SET:
-                confirmed_items.append(item)
+        confirmed_items = [
+            dict(item)
+            for item in details
+            if item.get('확인여부', '').strip().upper() in DETAIL_CONFIRMED_SET
+        ]
         if confirmed_items:
             period_choice = st.selectbox(
                 '확인완료 이력 조회 기간',
