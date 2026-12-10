@@ -3,6 +3,7 @@ Environment: HISMEDI_GCP_SERVICE_ACCOUNT_JSON, HISMEDI_HIRA_SERVICE_KEY,
 HISMEDI_SPREADSHEET_ID. Never auto-approve changes.
 """
 from __future__ import annotations
+
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -37,10 +38,10 @@ MAX_WORKERS = 4
 REQUEST_INTERVAL_SEC = 0.15
 MAX_RETRIES = 1
 FORCED_TIMEOUT = (4, 10)
-CONSECUTIVE_ERROR_BAILOUT = 25
-MAX_ERROR_DETAIL_ROWS = 15
-SOFT_TIME_LIMIT_SEC = 22 * 60
-FAILURE_ERROR_RATIO = 0.30
+CONSECUTIVE_ERROR_BAILOUT = 20
+MAX_ERROR_DETAIL_ROWS = 10
+SOFT_TIME_LIMIT_SEC = 15 * 60
+FAILURE_ERROR_RATIO = 0.35
 _thread_local = threading.local()
 
 
@@ -71,37 +72,19 @@ def read_rows(ws):
   ]
 
 
-def status_sheet(book):
+def ensure_sheet(book, title: str, headers: list[str], rows: int = 1000):
   try:
-    sheet = book.worksheet('HIRA_Check_Log')
+    sheet = book.worksheet(title)
   except WorksheetNotFound:
-    sheet = book.add_worksheet(
-        title='HIRA_Check_Log', rows=1000, cols=len(STATUS_HEADERS)
-    )
+    sheet = book.add_worksheet(title=title, rows=rows, cols=len(headers))
   header = sheet.row_values(1)
+  end_col = chr(ord('A') + len(headers) - 1)
   if not header:
     sheet.update(
-        range_name='A1:J1', values=[STATUS_HEADERS], value_input_option='RAW'
+        range_name=f'A1:{end_col}1', values=[headers], value_input_option='RAW'
     )
-  elif header != STATUS_HEADERS:
-    raise ValueError('HIRA_Check_Log schema mismatch')
-  return sheet
-
-
-def detail_sheet(book):
-  try:
-    sheet = book.worksheet('HIRA_Check_Detail')
-  except WorksheetNotFound:
-    sheet = book.add_worksheet(
-        title='HIRA_Check_Detail', rows=1000, cols=len(DETAIL_HEADERS)
-    )
-  header = sheet.row_values(1)
-  if not header:
-    sheet.update(
-        range_name='A1:E1', values=[DETAIL_HEADERS], value_input_option='RAW'
-    )
-  elif header != DETAIL_HEADERS:
-    raise ValueError('HIRA_Check_Detail schema mismatch')
+  elif header != headers:
+    raise ValueError(f'{title} schema mismatch')
   return sheet
 
 
@@ -119,22 +102,26 @@ def _fetch_worker(code: str, key: str):
   raise last_exc
 
 
-def main():
+def load_credentials() -> dict:
   raw = os.environ['HISMEDI_GCP_SERVICE_ACCOUNT_JSON'].strip()
   if not raw:
     raise ValueError('Google service account secret is empty')
   try:
-    credentials = json.loads(raw)
+    creds = json.loads(raw)
     print('Google credentials: JSON format', flush=True)
   except json.JSONDecodeError:
     config = tomllib.loads(raw)
-    credentials = config.get('gcp_service_account', config)
+    creds = config.get('gcp_service_account', config)
     print('Google credentials: TOML format', flush=True)
-  if not isinstance(credentials, dict) or not all(
-      credentials.get(k) for k in ('client_email', 'private_key', 'token_uri')
+  if not isinstance(creds, dict) or not all(
+      creds.get(k) for k in ('client_email', 'private_key', 'token_uri')
   ):
     raise ValueError('Invalid Google service account credentials')
+  return creds
 
+
+def main():
+  credentials = load_credentials()
   key = os.environ['HISMEDI_HIRA_SERVICE_KEY'].strip()
   spreadsheet = os.environ['HISMEDI_SPREADSHEET_ID'].strip()
   if not key:
@@ -160,10 +147,10 @@ def main():
     raise RuntimeError('Google Spreadsheet connection failed') from None
   print('Google Spreadsheet connection: SUCCESS', flush=True)
 
-  sheet = status_sheet(book)
+  log_ws = ensure_sheet(book, 'HIRA_Check_Log', STATUS_HEADERS)
   run_id = uuid.uuid4().hex
   started = datetime.now(KST).isoformat(timespec='seconds')
-  sheet.append_row(
+  log_ws.append_row(
       [run_id, started, '', '진행중', '', '', '', '', '', ''],
       value_input_option='RAW',
   )
@@ -180,39 +167,44 @@ def main():
   }
   state = '실패'
   note = '점검 중단'
+
   try:
     check(book, key, stats, run_id)
     attempted = stats['checked'] + stats['errors']
     err_ratio = (stats['errors'] / attempted) if attempted else 1.0
 
-    if stats['aborted_api'] or stats['checked'] == 0 or err_ratio >= FAILURE_ERROR_RATIO:
+    if (
+        stats['aborted_api']
+        or stats['checked'] == 0
+        or err_ratio >= FAILURE_ERROR_RATIO
+    ):
       state = '실패'
       note = (
           f"API 오류 과다 ({stats['errors']}/{attempted}건,"
           f" {stats['sample_error']})"
       ).strip()
       raise RuntimeError(note)
-    elif stats['timed_out'] or stats['errors'] > 0:
+    if stats['timed_out'] or stats['errors'] > 0:
       state = '부분완료'
       parts = []
       if stats['timed_out']:
         parts.append(f"시간상한({SOFT_TIME_LIMIT_SEC // 60}분) 도달")
       if stats['errors'] > 0:
-        parts.append(f"일부 조회오류 {stats['errors']}건 ({stats['sample_error']})")
+        parts.append(f"조회오류 {stats['errors']}건 ({stats['sample_error']})")
       note = '; '.join(parts)
     else:
       state = '확인필요' if stats['ambiguous'] or not stats['total'] else '완료'
-      note = '신규 승인대기만 등록; 확인필요는 신규/변동 품목 건수'
+      note = '상한가 변경 건만 대기 등록'
   except Exception as exc:
     detail_msg = f'{type(exc).__name__}: {exc}'.strip(': ')
     note = detail_msg[:180]
     raise RuntimeError('Nightly check failed: ' + note) from None
   finally:
-    rows = sheet.col_values(1)
+    rows = log_ws.col_values(1)
     row = next((i for i, v in enumerate(rows, 1) if v == run_id), None)
     if row is None:
       raise RuntimeError('Check log row missing')
-    sheet.update(
+    log_ws.update(
         range_name=f'A{row}:J{row}',
         values=[[
             run_id,
@@ -241,8 +233,8 @@ def check(book, key, stats, run_id):
   if not all(k in ch for k in NEEDED):
     raise ValueError('HIRA_Change schema mismatch')
 
-  detail = detail_sheet(book)
-  _, existing_details = read_rows(detail)
+  detail_ws = ensure_sheet(book, 'HIRA_Check_Detail', DETAIL_HEADERS)
+  _, existing_details = read_rows(detail_ws)
   seen_review_keys = {
       (
           r.get('병원품목ID', ''),
@@ -267,7 +259,8 @@ def check(book, key, stats, run_id):
   items = sorted(by_code.items())
   stats['total'] = len(items)
   print(
-      f'Loaded {len(items)} unique HIRA codes (workers={MAX_WORKERS})', flush=True
+      f'Loaded {len(items)} active HIRA codes (workers={MAX_WORKERS})',
+      flush=True,
   )
 
   pending = {
@@ -275,7 +268,7 @@ def check(book, key, stats, run_id):
       for r in changes
       if r.get('상태') == '대기'
   }
-  prepared, failed, ambiguous, review_to_append = [], [], [], []
+  prepared, failed, ambiguous, detail_to_append = [], [], [], []
   error_detail_added = 0
   consecutive_errors = 0
   checked = 0
@@ -306,6 +299,7 @@ def check(book, key, stats, run_id):
           consecutive_errors = 0
           checked += 1
           stats['checked'] = checked
+
           for hospital in rows:
             matched, reason = resolve_record(official, hospital, today)
             if not matched:
@@ -314,10 +308,11 @@ def check(book, key, stats, run_id):
               rk = (hospital.get('병원품목ID', ''), code, '확인필요', reason)
               if rk not in seen_review_keys:
                 seen_review_keys.add(rk)
-                review_to_append.append(
+                detail_to_append.append(
                     [run_id, hospital.get('병원품목ID', ''), code, '확인필요', reason]
                 )
               continue
+
             status, changed, reason = assess_price(hospital, matched)
             if status == 'review':
               stats['ambiguous'] += 1
@@ -325,17 +320,22 @@ def check(book, key, stats, run_id):
               rk = (hospital['병원품목ID'], code, '확인필요', reason)
               if rk not in seen_review_keys:
                 seen_review_keys.add(rk)
-                review_to_append.append(
+                detail_to_append.append(
                     [run_id, hospital['병원품목ID'], code, '확인필요', reason]
                 )
-            elif status == 'unpriced':
               continue
-            if not changed:
+            if status == 'unpriced' or not changed:
               continue
-            k = (hospital['병원품목ID'], changed['변경항목'], changed['신규값'])
-            if k in pending:
+
+            key_tuple = (
+                hospital['병원품목ID'],
+                changed.get('변경항목', ''),
+                changed.get('신규값', ''),
+            )
+            if key_tuple in pending:
               continue
-            pending.add(k)
+            pending.add(key_tuple)
+
             item = {
                 '변경ID': uuid.uuid4().hex,
                 '발견일시': datetime.now(KST).isoformat(timespec='seconds'),
@@ -343,10 +343,11 @@ def check(book, key, stats, run_id):
                 'Hira_코드': code,
                 **changed,
                 '상태': '대기',
-                '출처': '심평원 공식 OpenAPI / GitHub Actions',
-                '비고': '새벽 자동점검',
+                '출처': '심평원 OpenAPI / GitHub Actions',
+                '비고': '상한가 자동점검',
             }
             prepared.append([item.get(col, '') for col in ch])
+
         except Exception as exc:
           stats['errors'] += 1
           consecutive_errors += 1
@@ -355,9 +356,7 @@ def check(book, key, stats, run_id):
             stats['sample_error'] = err_detail
           failed.append(f'{code}: {err_detail}')
           if error_detail_added < MAX_ERROR_DETAIL_ROWS:
-            review_to_append.append(
-                [run_id, '', code, '조회오류', err_detail]
-            )
+            detail_to_append.append([run_id, '', code, '조회오류', err_detail])
             error_detail_added += 1
 
       done_so_far = min(start + len(batch), len(items))
@@ -378,8 +377,8 @@ def check(book, key, stats, run_id):
         )
         break
 
-  if review_to_append:
-    detail.append_rows(review_to_append, value_input_option='RAW')
+  if detail_to_append:
+    detail_ws.append_rows(detail_to_append, value_input_option='RAW')
   if prepared:
     book.worksheet('HIRA_Change').append_rows(prepared, value_input_option='RAW')
     stats['created'] = len(prepared)
