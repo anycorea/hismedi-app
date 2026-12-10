@@ -20,6 +20,7 @@ import requests
 
 KST = timezone(timedelta(hours=9))
 DEFAULT_DRIVE_FOLDER_ID = '1mUfiKhCXqduvIwCy4k1Ms9JvtR0Q9luu'
+HIRA_PRICE_FIELD = 'Hira_상한금액'
 
 NEEDED = [
     '변경ID', '발견일시', '병원품목ID', 'Hira_코드', '변경항목',
@@ -38,6 +39,12 @@ CONFIRMED_VALUES = {'확인완료', '완료', 'Y', 'YES', 'TRUE', '1'}
 
 DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.readonly'
 SHEETS_SCOPE = 'https://www.googleapis.com/auth/spreadsheets'
+
+
+def normalize_hira_change_field(value):
+  """HIRA_Change의 이전 상한가 항목명을 병원 DB 컬럼명으로 해석한다."""
+  field = str(value or '').strip()
+  return HIRA_PRICE_FIELD if field in ('상한금액', HIRA_PRICE_FIELD) else field
 
 
 def load_credentials() -> dict:
@@ -370,7 +377,7 @@ def main():
     }
 
     pending = {
-        (r.get('병원품목ID'), r.get('변경항목'), r.get('신규값'))
+        (r.get('병원품목ID'), normalize_hira_change_field(r.get('변경항목')), r.get('신규값'))
         for r in changes
         if r.get('상태') == '대기'
     }
@@ -412,7 +419,7 @@ def main():
             if hosp_price == info['curr_price']:
               continue
             old_price_str = _fmt_price(hosp_price) or str(hosp.get('Hira_상한금액') or '').strip()
-            key_tuple = (hosp['병원품목ID'], '상한금액', new_price_str)
+            key_tuple = (hosp['병원품목ID'], HIRA_PRICE_FIELD, new_price_str)
             if key_tuple in pending:
               continue
             pending.add(key_tuple)
@@ -421,7 +428,7 @@ def main():
                 '발견일시': now_iso,
                 '병원품목ID': hosp['병원품목ID'],
                 'Hira_코드': code,
-                '변경항목': '상한금액',
+                '변경항목': HIRA_PRICE_FIELD,
                 '기존값': old_price_str,
                 '신규값': new_price_str,
                 '적용일자': info['curr_date'],

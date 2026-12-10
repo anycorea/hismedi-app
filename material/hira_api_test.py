@@ -28,6 +28,12 @@ def field_aliases(field):
 
 SEARCH = ['mcatCd','itmNm','nomNm','mnfEntpNm','impEntpNm','kind']
 KST = timezone(timedelta(hours=9))
+HIRA_PRICE_FIELD = 'Hira_상한금액'
+
+def normalize_hira_change_field(value):
+    """HIRA_Change의 이전 상한가 항목명을 병원 DB 컬럼명으로 해석한다."""
+    field = str(value or '').strip()
+    return HIRA_PRICE_FIELD if field in ('상한금액', HIRA_PRICE_FIELD) else field
 
 def norm(value):
     return unicodedata.normalize('NFKC', str(value)).casefold()
@@ -300,7 +306,7 @@ def ocs_complete(target,operator):
     if not operator.strip(): raise ValueError('처리자 이름을 입력하세요.')
     current=next((r for r in review_rows('HIRA_Change') if r.get('변경ID')==target.get('변경ID')),None)
     keys=('병원품목ID','Hira_코드','기존값','신규값','적용일자','변경항목','상태')
-    if not current or any(current.get(k)!=target.get(k) for k in keys) or current.get('상태') not in ('대기','승인') or current.get('변경항목')!='Hira_상한금액':
+    if not current or any(current.get(k)!=target.get(k) for k in keys) or current.get('상태') not in ('대기','승인') or normalize_hira_change_field(current.get('변경항목'))!=HIRA_PRICE_FIELD:
         raise ValueError('변경 상태가 달라졌습니다. 다시 조회하세요.')
     if any(r.get('변경ID')==current['변경ID'] for r in review_rows('HIRA_OCS_Log',True)):
         return
@@ -343,7 +349,7 @@ def render_review():
     def view(r):
         m=master.get(r.get('병원품목ID'),{})
         return {'품명':m.get('관리품명',''), '규격':m.get('관리규격',''),'수가코드':m.get('OCS_수가코드',''),'표준코드':m.get('OCS_표준코드',''),'심평원 코드':r.get('Hira_코드',''),'기존 상한가':money(r.get('기존값','')),'변경 상한가':money(r.get('신규값','')),'적용일':r.get('적용일자',''),'병원 DB 상태':r.get('상태','')}
-    changes=[r for r in changes if r.get('변경항목')=='Hira_상한금액']
+    changes=[r for r in changes if normalize_hira_change_field(r.get('변경항목'))==HIRA_PRICE_FIELD]
     if logs:
         last=logs[-1]
 
