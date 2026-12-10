@@ -31,6 +31,12 @@ except Exception:
 st.set_page_config(page_title="HISMEDI | 치료재료 관리", page_icon=page_icon, layout="wide")
 KST = timezone(timedelta(hours=9))
 LOGGER = logging.getLogger("hismedi.material")
+HIRA_PRICE_FIELD = 'Hira_상한금액'
+
+def normalize_hira_change_field(value):
+    """HIRA_Change의 이전 상한가 항목명을 병원 DB 컬럼명으로 해석한다."""
+    field = str(value or '').strip()
+    return HIRA_PRICE_FIELD if field in ('상한금액', HIRA_PRICE_FIELD) else field
 
 def now(): return datetime.now(KST).isoformat(timespec="seconds")
 
@@ -1396,13 +1402,14 @@ def render_hira_changes():
                 try:
                     must_master()
                     ch,previous=sheet_data('HIRA_Change');require_columns(ch,CHANGE_REQUIRED,'HIRA_Change')
-                    keys={(r['병원품목ID'],r['변경항목'],r['신규값']) for r in previous if r.get('상태')=='대기'}
+                    keys={(r['병원품목ID'],normalize_hira_change_field(r['변경항목']),r['신규값']) for r in previous if r.get('상태')=='대기'}
                     rows=[]
                     for c in changes:
-                        key=(c['병원품목ID'],c['변경항목'],c['신규값'])
+                        field=normalize_hira_change_field(c['변경항목'])
+                        key=(c['병원품목ID'],field,c['신규값'])
                         if key in keys:continue
                         keys.add(key)
-                        rec={'변경ID':uuid.uuid4().hex,'발견일시':now(),**c,'상태':'대기'}
+                        rec={'변경ID':uuid.uuid4().hex,'발견일시':now(),**c,'변경항목':field,'상태':'대기'}
                         rows.append([rec.get(column,'') for column in ch])
                     if rows:ws('HIRA_Change').append_rows(rows,value_input_option='RAW')
                     refresh();st.session_state.pop('hira_preview',None)
@@ -1413,7 +1420,7 @@ def render_hira_changes():
     require_columns(ch,CHANGE_REQUIRED,'HIRA_Change')
     pending=[r for r in pending if r.get('상태')=='대기']
     if not pending:st.info('승인 대기 중인 변경이 없습니다.');return
-    choices={r['변경ID']:f"{r['병원품목ID']} / {r['변경항목']} : {r['기존값']} → {r['신규값']}" for r in pending}
+    choices={r['변경ID']:f"{r['병원품목ID']} / {normalize_hira_change_field(r['변경항목'])} : {r['기존값']} → {r['신규값']}" for r in pending}
     mid=st.selectbox('승인 대상',list(choices),format_func=lambda x:choices[x])
     target=next(r for r in pending if r['변경ID']==mid)
     st.write(f"**적용일자:** {target['적용일자']}　**고시:** {target['고시번호']}")
@@ -1429,10 +1436,11 @@ def render_hira_changes():
             if decision=='승인':
                 mh,master=sheet_data('Hospital_Master')
                 item=next((r for r in master if r['병원품목ID']==row['병원품목ID']),None)
-                if not item or row['변경항목'] not in mh:raise ValueError('변경 대상 또는 컬럼이 없습니다.')
-                if safe_str(item[row['변경항목']])!=row['기존값']:raise ValueError('기존 값이 바뀌었습니다. 다시 비교하세요.')
-                if row['변경항목'] not in ('Hira_상한금액',):raise ValueError('자동 승인 허용 항목이 아닙니다.')
-                set_fields('Hospital_Master',item,{row['변경항목']:row['신규값'],**({'수정일':now(),'수정자':st.session_state.employee_id} if all(x in mh for x in ('수정일','수정자')) else {})},mh)
+                field=normalize_hira_change_field(row['변경항목'])
+                if not item or field not in mh:raise ValueError('변경 대상 또는 컬럼이 없습니다.')
+                if safe_str(item[field])!=row['기존값']:raise ValueError('기존 값이 바뀌었습니다. 다시 비교하세요.')
+                if field!=HIRA_PRICE_FIELD:raise ValueError('자동 승인 허용 항목이 아닙니다.')
+                set_fields('Hospital_Master',item,{field:row['신규값'],**({'수정일':now(),'수정자':st.session_state.employee_id} if all(x in mh for x in ('수정일','수정자')) else {})},mh)
             ch,new_rows=sheet_data('HIRA_Change')
             row=next(r for r in new_rows if r['변경ID']==mid)
             set_fields('HIRA_Change',row,{'상태':decision,'승인자':st.session_state.employee_id,'승인일시':now(),'반영일시':now() if decision=='승인' else ''},ch)
