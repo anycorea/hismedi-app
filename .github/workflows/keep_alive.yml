@@ -2,8 +2,8 @@ name: Wake Streamlit Apps
 
 on:
   schedule:
-    # UTC 21:07 / 09:07 = KST 06:07 / 18:07
-    - cron: '7 9,21 * * *'
+    # 한국시간 매일 00:07 / 06:07 / 12:07 / 18:07
+    - cron: '7 3,9,15,21 * * *'
   workflow_dispatch:
 
 permissions: {}
