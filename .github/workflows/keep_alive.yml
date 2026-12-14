@@ -2,8 +2,10 @@ name: Wake Streamlit Apps
 
 on:
   schedule:
-    # 한국시간 매일 07:30
+    # KST 06:50, 07:30, 08:10 (누락/지연 대비 다중 슬롯)
+    - cron: '50 21 * * *'
     - cron: '30 22 * * *'
+    - cron: '10 23 * * *'
   workflow_dispatch:
 
 permissions: {}
@@ -14,7 +16,7 @@ concurrency:
 jobs:
   wake:
     runs-on: ubuntu-24.04
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -35,32 +37,44 @@ jobs:
           from datetime import datetime, timezone
           from zoneinfo import ZoneInfo
           from playwright.async_api import async_playwright, Error
-          
+
           APPS = [
-                        ('인증', 'https://hismedi-app-nlyfdy5m68hfmnafchqbrr.streamlit.app/'),
-                        ('모바일진료예약', 'https://hismedi-app-2tjy6mrzdvuu2ohmb6cihq.streamlit.app/'),
-                        ('주요업무보고', 'https://hismedi-app-akdbdih2rgeo5pzzkvj2ig.streamlit.app/'),
-                        ('약무업무', 'https://hismedi-app-f9r3rufhcehlfn7zgq6qtq.streamlit.app/'),
-                        ('심평원치료재료', 'https://hismedi-app-hira-api.streamlit.app/'),
-                        ('인사관리', 'https://hismedi-app-a3cyqhakd7fpgnnn3ugezs.streamlit.app/'),
-                        ('치료재료관리', 'https://hismedi-app-material.streamlit.app/'),
-                        ('의료진안내', 'https://hismedi-app-medical.streamlit.app/'),
-                        ('뉴스스크랩', 'https://hismedi-app-vsvzyqge54k9qb6vnfl8n2.streamlit.app/'),
-                        ('모바일주차등록', 'https://hismedi-parking.streamlit.app/'),
-                        ('내과처방현황', 'https://hismedi-app-pnzu8rxkdsryeq2www5hu8.streamlit.app/'),
-                        ('진료실적보고', 'https://hismedi-app-report.streamlit.app/'),
-                        ('진료현황', 'https://hismedi-app-dailyreport.streamlit.app/'),
-                        ('백신통계', 'https://hismedi-app-stat-vac.streamlit.app/'),
-                        ('비급여안내', 'https://hismedi-app-unpaid.streamlit.app/'),
-                        ('예방접종예진표', 'https://hismedi-vaccination.streamlit.app/'),
-                        ('키오스크', 'https://hismedi-app-kiosk.streamlit.app/'),
-                        ('주간업무보고', 'https://hismedi-app-h6jc8egutxhnhafthftq89.streamlit.app/'),
+              ('인증', 'https://hismedi-app-nlyfdy5m68hfmnafchqbrr.streamlit.app/'),
+              ('모바일진료예약', 'https://hismedi-app-2tjy6mrzdvuu2ohmb6cihq.streamlit.app/'),
+              ('주요업무보고', 'https://hismedi-app-akdbdih2rgeo5pzzkvj2ig.streamlit.app/'),
+              ('약무업무', 'https://hismedi-app-f9r3rufhcehlfn7zgq6qtq.streamlit.app/'),
+              ('심평원치료재료', 'https://hismedi-app-hira-api.streamlit.app/'),
+              ('인사관리', 'https://hismedi-app-a3cyqhakd7fpgnnn3ugezs.streamlit.app/'),
+              ('치료재료관리', 'https://hismedi-app-material.streamlit.app/'),
+              ('의료진안내', 'https://hismedi-app-medical.streamlit.app/'),
+              ('뉴스스크랩', 'https://hismedi-app-vsvzyqge54k9qb6vnfl8n2.streamlit.app/'),
+              ('모바일주차등록', 'https://hismedi-parking.streamlit.app/'),
+              ('내과처방현황', 'https://hismedi-app-pnzu8rxkdsryeq2www5hu8.streamlit.app/'),
+              ('진료실적보고', 'https://hismedi-app-report.streamlit.app/'),
+              ('진료현황', 'https://hismedi-app-dailyreport.streamlit.app/'),
+              ('백신통계', 'https://hismedi-app-stat-vac.streamlit.app/'),
+              ('비급여안내', 'https://hismedi-app-unpaid.streamlit.app/'),
+              ('예방접종예진표', 'https://hismedi-vaccination.streamlit.app/'),
+              ('키오스크', 'https://hismedi-app-kiosk.streamlit.app/'),
+              ('주간업무보고', 'https://hismedi-app-h6jc8egutxhnhafthftq89.streamlit.app/'),
           ]
           MAX_PARALLEL = 6
           ATTEMPTS = 2
-          ATTEMPT_LIMIT = 48
+          ATTEMPT_LIMIT = 55
           WAKE_PATTERN = re.compile(r'get this app back up|wake (?:up )?app|앱.*깨우', re.I)
-          
+
+          async def is_ui_ready(page) -> bool:
+              for frame in page.frames:
+                  try:
+                      app = frame.locator('[data-testid="stAppViewContainer"]').first
+                      if await app.count() and await app.is_visible():
+                          err = frame.locator('[data-testid="stException"]').first
+                          if not (await err.count() and await err.is_visible()):
+                              return True
+                  except Error:
+                      pass
+              return False
+
           async def check(browser, semaphore, name, url):
               async with semaphore:
                   details = 'not reached'
@@ -77,9 +91,14 @@ jobs:
                               response = await page.goto(url, wait_until='domcontentloaded', timeout=12000)
                               status = str(response.status) if response else 'none'
                           except Error as exc:
-                              details = 'navigation '+type(exc).__name__
-                          # A sleeping app can show its wake button inside an iframe.
-                          while time.monotonic()-started < ATTEMPT_LIMIT:
+                              details = 'navigation ' + type(exc).__name__
+
+                          while time.monotonic() - started < ATTEMPT_LIMIT:
+                              if await is_ui_ready(page):
+                                  await asyncio.sleep(3)
+                                  print(f'{name}: READY', flush=True)
+                                  return name, 'READY', f'HTTP {status}; UI observed'
+
                               for frame in page.frames:
                                   try:
                                       button = frame.get_by_role('button', name=WAKE_PATTERN).first
@@ -90,78 +109,72 @@ jobs:
                                           break
                                   except Error:
                                       pass
-                              # UI present is stronger than an HTTP 200 response.
-                              try:
-                                  visible = False
-                                  for frame in page.frames:
-                                      app = frame.locator('[data-testid="stAppViewContainer"]').first
-                                      if await app.count() and await app.is_visible():
-                                          err = frame.locator('[data-testid="stException"]').first
-                                          if not (await err.count() and await err.is_visible()):
-                                              visible = True
-                                              break
-                                  if visible:
-                                      await asyncio.sleep(4)
-                                      print(f'{name}: READY',flush=True)
-                                      return name,'READY',f'HTTP {status}; UI observed'
-                              except Error:
-                                  pass
+
                               if clicked:
-                                  # Give a sleeping instance time to boot, without requiring
-                                  # private hospital screens or browser extensions to render.
-                                  await asyncio.sleep(12)
-                                  print(f'{name}: REQUESTED',flush=True)
-                                  return name,'REQUESTED',f'HTTP {status}; wake button clicked'
+                                  boot_deadline = min(time.monotonic() + 24, started + ATTEMPT_LIMIT)
+                                  while time.monotonic() < boot_deadline:
+                                      if await is_ui_ready(page):
+                                          await asyncio.sleep(2)
+                                          print(f'{name}: READY', flush=True)
+                                          return name, 'READY', f'HTTP {status}; wake clicked & UI ready'
+                                      await asyncio.sleep(2)
+                                  print(f'{name}: REQUESTED', flush=True)
+                                  return name, 'REQUESTED', f'HTTP {status}; wake button clicked'
+
                               await asyncio.sleep(2)
-                          details=f'timeout; HTTP {status}'
+
+                          details = f'timeout; HTTP {status}'
                       except Exception as exc:
-                          details=type(exc).__name__
+                          details = type(exc).__name__
                       finally:
                           await context.close()
                       if attempt < ATTEMPTS:
                           await asyncio.sleep(2)
-                  print(f'::warning::{name}: UNCONFIRMED ({details})',flush=True)
-                  return name,'UNCONFIRMED',details
-          
+                  print(f'::warning::{name}: UNCONFIRMED ({details})', flush=True)
+                  return name, 'UNCONFIRMED', details
+
           async def main():
-              now=datetime.now(timezone.utc)
-              scheduled=os.getenv('GITHUB_EVENT_NAME')=='schedule'
-              kst=now.astimezone(ZoneInfo('Asia/Seoul'))
-              print(f'Trigger: {os.getenv("GITHUB_EVENT_NAME", "unknown")} / start {kst.isoformat(timespec="seconds")}',flush=True)
-              # Report timing as observation, not proof that the scheduler was dropped.
-              if scheduled:
-                  minutes=kst.hour*60+kst.minute
-                  target=min((6*60+7,18*60+7),key=lambda x:min((minutes-x)%1440,(x-minutes)%1440))
-                  offset=(minutes-target)%1440
-                  if offset>720: offset-=1440
-                  print(f'Approximate offset from closest scheduled KST time: {offset:+d} minutes',flush=True)
+              now = datetime.now(timezone.utc)
+              kst = now.astimezone(ZoneInfo('Asia/Seoul'))
+              print(f'Trigger: {os.getenv("GITHUB_EVENT_NAME", "unknown")} / start {kst.isoformat(timespec="seconds")}', flush=True)
+
               async with async_playwright() as p:
-                  browser=await p.chromium.launch(headless=True)
+                  browser = await p.chromium.launch(headless=True)
                   try:
-                      semaphore=asyncio.Semaphore(MAX_PARALLEL)
-                      # One task failure must not cancel other applications.
-                      results=await asyncio.gather(*(check(browser,semaphore,n,u) for n,u in APPS),return_exceptions=True)
+                      semaphore = asyncio.Semaphore(MAX_PARALLEL)
+                      results = await asyncio.gather(*(check(browser, semaphore, n, u) for n, u in APPS), return_exceptions=True)
                   finally:
                       await browser.close()
-              normalized=[]
-              for app,result in zip(APPS,results):
-                  if isinstance(result,BaseException):
-                      normalized.append((app[0],'UNCONFIRMED',type(result).__name__))
+
+              normalized = []
+              for app, result in zip(APPS, results):
+                  if isinstance(result, BaseException):
+                      normalized.append((app[0], 'UNCONFIRMED', type(result).__name__))
                   else:
                       normalized.append(result)
-              lines=[f'## Streamlit wake — {kst:%Y-%m-%d %H:%M KST}', '',
-                     f'Trigger: {os.getenv("GITHUB_EVENT_NAME","unknown")}', '',
-                     '| App | Result | Detail |','|---|---|---|']
-              lines += [f'| {n} | {state} | {detail} |' for n,state,detail in normalized]
-              lines += ['', 'READY: Streamlit UI observed. REQUESTED: wake button clicked; startup not confirmed. UNCONFIRMED: no evidence of either.',
-                        'This does not guarantee continuous uptime or hospital function availability.']
-              summary='\n'.join(lines)+'\n'
-              print(summary,flush=True)
-              path=os.getenv('GITHUB_STEP_SUMMARY')
+
+              lines = [
+                  f'## Streamlit wake — {kst:%Y-%m-%d %H:%M KST}',
+                  '',
+                  f'Trigger: {os.getenv("GITHUB_EVENT_NAME", "unknown")}',
+                  '',
+                  '| App | Result | Detail |',
+                  '|---|---|---|',
+              ]
+              lines += [f'| {n} | {state} | {detail} |' for n, state, detail in normalized]
+              lines += [
+                  '',
+                  'READY: Streamlit UI observed. REQUESTED: wake button clicked; startup not confirmed. UNCONFIRMED: no evidence of either.',
+                  'This does not guarantee continuous uptime or hospital function availability.',
+              ]
+              summary = '\n'.join(lines) + '\n'
+              print(summary, flush=True)
+              path = os.getenv('GITHUB_STEP_SUMMARY')
               if path:
-                  with open(path,'a',encoding='utf8') as f: f.write(summary)
-              # Never hide total connectivity failure. Per-app issues are warnings.
-              return 1 if not any(s in ('READY','REQUESTED') for _,s,_ in normalized) else 0
-          
+                  with open(path, 'a', encoding='utf8') as f:
+                      f.write(summary)
+
+              return 1 if not any(s in ('READY', 'REQUESTED') for _, s, _ in normalized) else 0
+
           raise SystemExit(asyncio.run(main()))
           PY
