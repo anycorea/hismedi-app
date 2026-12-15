@@ -167,9 +167,7 @@ jobs:
                   'READY: Streamlit UI observed. REQUESTED: wake button clicked; startup not confirmed. UNCONFIRMED: no evidence of either.',
                   'This does not guarantee continuous uptime or hospital function availability.',
               ]
-              summary = '
-'.join(lines) + '
-'
+              summary = '\n'.join(lines) + '\n'
               print(summary, flush=True)
               path = os.getenv('GITHUB_STEP_SUMMARY')
               if path:
