@@ -12,6 +12,7 @@ from pathlib import Path
 from io import BytesIO
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
+from threading import RLock
 import pandas as pd
 import streamlit as st
 import gspread
@@ -74,6 +75,11 @@ def refresh():
     load.clear()
     st.session_state['hm_grid_epoch']=st.session_state.get('hm_grid_epoch',0)+1
 
+@st.cache_resource(show_spinner=False)
+def request_write_lock():
+    """Serialize request state changes across sessions in this app process."""
+    return RLock()
+
 def colref(index):
     result=""
     while index:
@@ -123,6 +129,12 @@ PACK_HEADERS=['관리단위당수량']  # 재고기준단위는 선택 컬럼 (B
 
 STOCK_REQUIRED=['재고ID','부서코드','병원품목ID','기초재고','입고누계','출고누계','조정누계','현재고','재고단위','실사일','실사자','비고']
 REQUEST_REQUIRED=['신청ID','신청일','부서코드','신청자사번','병원품목ID','신청수량','신청단위','처리상태','승인자','승인일','출고수량','출고일','비고']
+REQUEST_CANCEL_STATUS='취소'
+REQUEST_CANCEL_HEADERS=['취소자사번','취소일시','취소사유','대리취소대상사번']
+REQUEST_CANCEL_SNAPSHOT_FIELDS=(
+    '처리상태','신청일','부서코드','신청자사번','병원품목ID','신청수량','신청단위',
+    '환산수량','재고기준단위','승인자','승인일','출고수량','출고일','수령자','수령일',
+)
 CHANGE_REQUIRED=['변경ID','발견일시','병원품목ID','Hira_코드','변경항목','기존값','신규값','적용일자','고시번호','상태','승인자','승인일시','반영일시','출처','비고']
 
 # Passwords: PBKDF2-SHA256, unique random salts, no plaintext PIN storage.
@@ -151,8 +163,11 @@ def departments():
 def catalog():
     h,rows=load('Hospital_Master');require_columns(h,MASTER_REQUIRED,'Hospital_Master');return h,rows
 
-def department_options(user, include_all=False):
-    _,depts=departments()
+def department_options(user, include_all=False, *, fresh=False):
+    if fresh:
+        h,depts=sheet_data('Dept');require_columns(h,DEPT_REQUIRED,'Dept')
+    else:
+        _,depts=departments()
     names={r['부서명']:r['부서코드'] for r in depts if active(r.get('사용여부'))}
     if user.get('권한','').upper()=='MASTER' and not st.session_state.get('preview_user'): return names
     allowed=[x.strip() for x in user.get('관리부서','').split(',') if x.strip()]
@@ -975,6 +990,79 @@ def load_inventory():
 def load_requests():
     h,rows=load('Hospital_Request');require_columns(h,REQUEST_REQUIRED,'Hospital_Request');return h,rows
 
+
+def request_cancel_departments(user, *, fresh=False):
+    deps=department_options(user,fresh=fresh)
+    if st.session_state.get('hm_user_mode') and user.get('사번')!=st.session_state.get('employee_id'):
+        selected=st.session_state.get('hm_acting_dept')
+        return {selected:deps[selected]} if selected in deps else {}
+    return deps
+
+
+def request_cancel_allowed(row, user, *, departments_map=None):
+    """Display eligibility only; saving separately rechecks the live user and row."""
+    if st.session_state.get('preview_user') or row.get('처리상태')!='신청':return False
+    role=safe_str(user.get('권한')).upper()
+    if role=='MASTER':return not st.session_state.get('hm_user_mode')
+    if role!='USER' or not safe_str(user.get('사번')):return False
+    deps=request_cancel_departments(user) if departments_map is None else departments_map
+    return (row.get('신청자사번')==user['사번'] and row.get('부서코드') in deps.values())
+
+
+def cancel_pending_requests(user, selected_rows, reason):
+    """Cancel an entire validated selection; preserve all original request cells."""
+    require_real_session_write()
+    reason=safe_str(reason)
+    if not reason or len(reason)>300:
+        raise ValueError('취소 사유를 1~300자로 입력해 주세요.')
+    selected=list(selected_rows)
+    ids=[safe_str(r.get('신청ID')) for r in selected]
+    if not ids or any(not rid for rid in ids) or len(ids)!=len(set(ids)):
+        raise ValueError('취소할 신청을 다시 선택해 주세요. 신청ID가 없거나 중복되었습니다.')
+    with request_write_lock():
+        principal=workflow_principal(user)
+        if safe_str(principal.get('권한')).upper()=='MASTER':must_master()
+        permitted=request_cancel_departments(principal,fresh=True)
+        headers,rows=sheet_data('Hospital_Request')
+        require_columns(headers,REQUEST_REQUIRED,'Hospital_Request')
+        live_ids=[safe_str(r.get('신청ID')) for r in rows]
+        if any(not rid for rid in live_ids) or len(live_ids)!=len(set(live_ids)):
+            raise ValueError('신청ID가 없거나 중복된 기록이 있습니다. MASTER가 확인한 후 다시 처리해 주세요.')
+        by_id={safe_str(r.get('신청ID')):r for r in rows}
+        targets=[]
+        for snapshot,rid in zip(selected,ids):
+            latest=by_id.get(rid)
+            if latest is None or latest.get('처리상태')!='신청':
+                raise ValueError('선택한 신청의 상태가 변경되었습니다. 취소하지 않았으니 목록을 새로고침해 주세요.')
+            if not request_cancel_allowed(latest,principal,departments_map=permitted):
+                raise PermissionError('본인의 담당부서 내 신청대기 건만 취소할 수 있습니다. 다른 신청은 MASTER에게 요청하세요.')
+            if any(safe_str(latest.get(field))!=safe_str(snapshot.get(field))
+                   for field in REQUEST_CANCEL_SNAPSHOT_FIELDS):
+                raise ValueError('선택한 신청의 수량 또는 내용이 변경되었습니다. 다시 확인한 후 취소해 주세요.')
+            targets.append(latest)
+        # Optional audit columns are created only after every selected row validates.
+        # Header cells and cancellation cells are written together, without rewriting rows.
+        updated_headers=list(headers);ops=[]
+        for field in REQUEST_CANCEL_HEADERS:
+            if field not in updated_headers:
+                updated_headers.append(field)
+                ops.append({'range':f'{colref(len(updated_headers))}1','values':[[field]]})
+        actor=safe_str(st.session_state.get('employee_id'))
+        stamp=now()
+        values={'처리상태':REQUEST_CANCEL_STATUS,'취소자사번':actor,'취소일시':stamp,
+                '취소사유':reason,'대리취소대상사번':principal['사번'] if actor!=principal['사번'] else ''}
+        for row in targets:
+            for field,value in values.items():
+                ops.append({'range':f'{colref(updated_headers.index(field)+1)}{row["_row"]}',
+                            'values':[[value]]})
+        sheet=ws('Hospital_Request')
+        if len(updated_headers)>sheet.col_count:
+            sheet.add_cols(len(updated_headers)-sheet.col_count)
+        sheet.batch_update(ops,value_input_option='RAW')
+    refresh()
+    return len(targets)
+
+
 def receipt_totals(request_rows):
     """Confirmed receipts are counted once by unique request ID, never added again to Stock."""
     totals=defaultdict(int); seen=set()
@@ -1204,8 +1292,8 @@ def render_requests(user, filter_item_id=None, department_code=None, task=None, 
     visible.sort(key=lambda r:r.get('신청일',''),reverse=True)
     status='전체'
     if task not in ('승인','수령확인'):
-        status=st.selectbox('상태 필터',['전체','신청','승인(구매완료)','수령완료','반려','출고(구버전)'])
-        desired={'승인(구매완료)':'승인','출고(구버전)':'출고'}.get(status,status)
+        status=st.selectbox('상태 필터',['전체','신청','승인(구매완료)','수령완료','취소완료','반려','출고(구버전)'])
+        desired={'승인(구매완료)':'승인','출고(구버전)':'출고','취소완료':REQUEST_CANCEL_STATUS}.get(status,status)
         if desired!='전체':visible=[r for r in visible if r['처리상태']==desired]
     if not visible:
         st.info('처리할 내역이 없습니다.');return
@@ -1257,25 +1345,26 @@ def render_requests(user, filter_item_id=None, department_code=None, task=None, 
         st.caption(f'{len(approve)}건 선택 · MASTER 승인 = 구매 완료')
         if st.button(f'{len(approve)}건 일괄 승인(구매완료)',type='primary'):
             try:
-                require_real_session_write();must_master()
-                hh,live=sheet_data('Hospital_Request')
-                by_request={r['신청ID']:r for r in live}
-                if any(r['신청ID'] not in by_request or by_request[r['신청ID']]['처리상태']!='신청' for r in approve):
-                    raise ValueError('선택한 신청의 상태가 변경되었습니다. 동기화 후 다시 진행하세요.')
-                update_fields=['처리상태','승인자','승인일','출고수량','출고일']
-                require_columns(hh,update_fields,'Hospital_Request')
-                stamp=now();ops=[]
-                for r in approve:
-                    latest=by_request[r['신청ID']]
-                    values={'처리상태':'승인','승인자':st.session_state.employee_id,
-                            '승인일':stamp,'출고수량':posint(shipped_by_id[r['신청ID']]),'출고일':stamp}
-                    if latest['신청수량']!=r['신청수량']:raise ValueError('신청수량이 변경되었습니다. 다시 확인하세요.')
-                    if values['출고수량']*posint(latest.get('환산수량') or '1')>100000000:raise ValueError('출고 환산수량 범위를 확인하세요.')
-                    for field,value in values.items():
-                        ops.append({'range':f'{colref(hh.index(field)+1)}{latest["_row"]}',
-                                    'values':[[safe_str(value)]]})
-                ws('Hospital_Request').batch_update(ops,value_input_option='RAW')
-                dialog_done(f'{len(approve)}건 승인 완료')
+                with request_write_lock():
+                    require_real_session_write();must_master()
+                    hh,live=sheet_data('Hospital_Request')
+                    by_request={r['신청ID']:r for r in live}
+                    if any(r['신청ID'] not in by_request or by_request[r['신청ID']]['처리상태']!='신청' for r in approve):
+                        raise ValueError('선택한 신청의 상태가 변경되었습니다. 동기화 후 다시 진행하세요.')
+                    update_fields=['처리상태','승인자','승인일','출고수량','출고일']
+                    require_columns(hh,update_fields,'Hospital_Request')
+                    stamp=now();ops=[]
+                    for r in approve:
+                        latest=by_request[r['신청ID']]
+                        values={'처리상태':'승인','승인자':st.session_state.employee_id,
+                                '승인일':stamp,'출고수량':posint(shipped_by_id[r['신청ID']]),'출고일':stamp}
+                        if latest['신청수량']!=r['신청수량']:raise ValueError('신청수량이 변경되었습니다. 다시 확인하세요.')
+                        if values['출고수량']*posint(latest.get('환산수량') or '1')>100000000:raise ValueError('출고 환산수량 범위를 확인하세요.')
+                        for field,value in values.items():
+                            ops.append({'range':f'{colref(hh.index(field)+1)}{latest["_row"]}',
+                                        'values':[[safe_str(value)]]})
+                    ws('Hospital_Request').batch_update(ops,value_input_option='RAW')
+                    dialog_done(f'{len(approve)}건 승인 완료')
             except (ValueError,PermissionError) as exc:
                 st.error(f'처리 중단: {exc} · 상태를 다시 확인하세요.')
     elif all(r['처리상태'] in ('승인','출고') for r in picks):
@@ -1285,49 +1374,50 @@ def render_requests(user, filter_item_id=None, department_code=None, task=None, 
         receipt_check=st.checkbox('선택 품목의 실제 수령·수량을 확인했습니다.', key='receipt_batch_confirm_'+fingerprint)
         if st.button(f'{len(picks)}건 일괄 수령확인',type='primary',disabled=not receipt_check):
             try:
-                require_real_session_write()
-                principal=workflow_principal(user)
-                if not principal:raise PermissionError('로그인 권한이 변경되었습니다.')
-                permitted=set(department_options(principal).values())
-                hh,live=sheet_data('Hospital_Request')
-                require_columns(hh,['처리상태','출고수량','환산수량','재고기준단위','수령일','수령자'],'Hospital_Request')
-                ids=[r['신청ID'] for r in picks]
-                if len(ids)!=len(set(ids)):raise ValueError('중복 신청ID가 선택되었습니다.')
-                by_request={r['신청ID']:r for r in live}
-                if len(by_request)!=len(live):raise ValueError('기존 신청ID 중복으로 처리를 중단했습니다.')
-                _,latest_items=sheet_data('Hospital_Master')
-                items_by_id={r['병원품목ID']:r for r in latest_items}
-                _,live_stock=sheet_data('Hospital_Stock')
-                _,live_mov=movement_rows(required=True,fresh=True)
-                stock_by_key={(r['부서코드'],r['병원품목ID']):r for r in live_stock}
-                ops=[];stamp=now()
-                for rid in ids:
-                    rec=by_request.get(rid)
-                    if not rec or rec['처리상태'] not in ('승인','출고'):
-                        raise ValueError('신청 상태가 변경됐습니다. 새로고침 후 재시도하세요.')
-                    if principal['권한'].upper()!='MASTER' and rec['부서코드'] not in permitted:
-                        raise PermissionError('수령 가능 부서가 아닙니다.')
-                    qty=posint(rec.get('출고수량') or rec.get('신청수량'))
-                    factor=posint(rec.get('환산수량') or '1')
-                    item=items_by_id.get(rec['병원품목ID'])
-                    if not item:raise ValueError('품목 마스터에 없는 신청이 있습니다.')
-                    base=pack_details(item)[1]
-                    recorded_base=safe_str(rec.get('재고기준단위')) or base
-                    if recorded_base.upper()!=base.upper():
-                        raise ValueError('신청 당시의 재고기준단위와 현재 기준이 다릅니다. MASTER 확인이 필요합니다.')
-                    stock_row=stock_by_key.get((rec['부서코드'],rec['병원품목ID']))
-                    if any(r.get('재고단위','').upper()!=base.upper() for r in live_mov if r['부서코드']==rec['부서코드'] and r['병원품목ID']==rec['병원품목ID']):raise ValueError('사용 이력의 재고단위가 다릅니다.')
-                    if stock_row and safe_str(stock_row.get('재고단위')).upper()!=base.upper():
-                        raise ValueError('재고 시트의 단위가 다른 신청이 포함돼 있습니다.')
-                    if qty*factor>100000000:raise ValueError('환산수량이 지나치게 큽니다.')
-                    ops.append({'range':f'{colref(hh.index("처리상태")+1)}{rec["_row"]}', 'values':[['수령완료']]})
-                    if '수령일' in hh:ops.append({'range':f'{colref(hh.index("수령일")+1)}{rec["_row"]}', 'values':[[stamp]]})
-                    if '수령자' in hh:ops.append({'range':f'{colref(hh.index("수령자")+1)}{rec["_row"]}', 'values':[[principal['사번']]]})
-                    if principal['사번']!=st.session_state.get('employee_id'):
-                        ops.append({'range':f'{colref(hh.index("비고")+1)}{rec["_row"]}', 'values':[[delegated_memo(principal,rec.get('비고',''),'수령')]]})
-                # Google Sheets batch: requests change state once; inventory totals derive from that state.
-                ws('Hospital_Request').batch_update(ops,value_input_option='RAW')
-                dialog_done(f'{len(ids)}건 수령완료 · 재고 자동반영')
+                with request_write_lock():
+                    require_real_session_write()
+                    principal=workflow_principal(user)
+                    if not principal:raise PermissionError('로그인 권한이 변경되었습니다.')
+                    permitted=set(department_options(principal).values())
+                    hh,live=sheet_data('Hospital_Request')
+                    require_columns(hh,['처리상태','출고수량','환산수량','재고기준단위','수령일','수령자'],'Hospital_Request')
+                    ids=[r['신청ID'] for r in picks]
+                    if len(ids)!=len(set(ids)):raise ValueError('중복 신청ID가 선택되었습니다.')
+                    by_request={r['신청ID']:r for r in live}
+                    if len(by_request)!=len(live):raise ValueError('기존 신청ID 중복으로 처리를 중단했습니다.')
+                    _,latest_items=sheet_data('Hospital_Master')
+                    items_by_id={r['병원품목ID']:r for r in latest_items}
+                    _,live_stock=sheet_data('Hospital_Stock')
+                    _,live_mov=movement_rows(required=True,fresh=True)
+                    stock_by_key={(r['부서코드'],r['병원품목ID']):r for r in live_stock}
+                    ops=[];stamp=now()
+                    for rid in ids:
+                        rec=by_request.get(rid)
+                        if not rec or rec['처리상태'] not in ('승인','출고'):
+                            raise ValueError('신청 상태가 변경됐습니다. 새로고침 후 재시도하세요.')
+                        if principal['권한'].upper()!='MASTER' and rec['부서코드'] not in permitted:
+                            raise PermissionError('수령 가능 부서가 아닙니다.')
+                        qty=posint(rec.get('출고수량') or rec.get('신청수량'))
+                        factor=posint(rec.get('환산수량') or '1')
+                        item=items_by_id.get(rec['병원품목ID'])
+                        if not item:raise ValueError('품목 마스터에 없는 신청이 있습니다.')
+                        base=pack_details(item)[1]
+                        recorded_base=safe_str(rec.get('재고기준단위')) or base
+                        if recorded_base.upper()!=base.upper():
+                            raise ValueError('신청 당시의 재고기준단위와 현재 기준이 다릅니다. MASTER 확인이 필요합니다.')
+                        stock_row=stock_by_key.get((rec['부서코드'],rec['병원품목ID']))
+                        if any(r.get('재고단위','').upper()!=base.upper() for r in live_mov if r['부서코드']==rec['부서코드'] and r['병원품목ID']==rec['병원품목ID']):raise ValueError('사용 이력의 재고단위가 다릅니다.')
+                        if stock_row and safe_str(stock_row.get('재고단위')).upper()!=base.upper():
+                            raise ValueError('재고 시트의 단위가 다른 신청이 포함돼 있습니다.')
+                        if qty*factor>100000000:raise ValueError('환산수량이 지나치게 큽니다.')
+                        ops.append({'range':f'{colref(hh.index("처리상태")+1)}{rec["_row"]}', 'values':[['수령완료']]})
+                        if '수령일' in hh:ops.append({'range':f'{colref(hh.index("수령일")+1)}{rec["_row"]}', 'values':[[stamp]]})
+                        if '수령자' in hh:ops.append({'range':f'{colref(hh.index("수령자")+1)}{rec["_row"]}', 'values':[[principal['사번']]]})
+                        if principal['사번']!=st.session_state.get('employee_id'):
+                            ops.append({'range':f'{colref(hh.index("비고")+1)}{rec["_row"]}', 'values':[[delegated_memo(principal,rec.get('비고',''),'수령')]]})
+                    # Google Sheets batch: requests change state once; inventory totals derive from that state.
+                    ws('Hospital_Request').batch_update(ops,value_input_option='RAW')
+                    dialog_done(f'{len(ids)}건 수령완료 · 재고 자동반영')
             except (ValueError,PermissionError) as exc:st.error(f'수령 중단: {exc}')
     else:
         st.warning('서로 다른 처리상태를 함께 선택했습니다. 신청 또는 수령확인 건만 묶어 주세요.')
@@ -1649,35 +1739,106 @@ def initialize_master_if_needed(users,headers):
 def visible_request_history(user, item_id=None, department_code=None):
     """Read-only history, limited to authorized departments."""
     allowed=set(department_options(user).values())
+    master=(user.get('권한','').upper()=='MASTER' and not st.session_state.get('preview_user')
+            and not st.session_state.get('hm_user_mode'))
     _, rows=load_requests()
-    rows=[r for r in rows if r.get('부서코드') in allowed
+    rows=[r for r in rows if (master or r.get('부서코드') in allowed)
           and (item_id is None or r.get('병원품목ID')==item_id)
           and (department_code is None or r.get('부서코드')==department_code)]
     return sorted(rows,key=lambda r:(r.get('처리상태')=='신청',r.get('신청일','')),reverse=True)
 
 
-def request_history_table(rows, *, height=250):
-    if not rows:
-        st.caption('신청 내역이 없습니다.');return
+def request_history_records(rows):
     _,items=catalog();lookup={r['병원품목ID']:r for r in items}
     _,dd=departments();deps={r['부서코드']:r['부서명'] for r in dd}
     _,ee=employees();names={r['사번']:r['이름'] for r in ee}
+    canceled=any(r.get('처리상태')==REQUEST_CANCEL_STATUS for r in rows)
+    delegated=any(safe_str(r.get('대리취소대상사번')) for r in rows)
     data=[]
     for r in rows:
         item=lookup.get(r.get('병원품목ID'),{})
-        data.append({'신청일':r.get('신청일','').replace('T',' ')[:16],
-                     '부서':deps.get(r.get('부서코드'),''),'신청자':names.get(r.get('신청자사번'),''),
-                     '품명':item.get('관리품명',''),'규격':item.get('관리규격',''),
+        record={'신청일':r.get('신청일','').replace('T',' ')[:16],
+                     '부서':deps.get(r.get('부서코드'),r.get('부서코드','')),
+                     '신청자':names.get(r.get('신청자사번'),r.get('신청자사번','')),
+                     '품명':item.get('관리품명') or r.get('병원품목ID',''),'규격':item.get('관리규격',''),
                      '신청수량':r.get('신청수량',''),'단위':r.get('신청단위',''),'비고':r.get('비고',''),
-                     '출고수량':r.get('출고수량',''),'상태':{'신청':'신청대기','승인':'수령대기','출고':'수령대기'}.get(r.get('처리상태'),r.get('처리상태',''))})
-    st.dataframe(pd.DataFrame(data),hide_index=True,use_container_width=True,height=height)
+                     '출고수량':r.get('출고수량',''),
+                     '상태':{'신청':'신청대기','승인':'수령대기','출고':'수령대기',REQUEST_CANCEL_STATUS:'취소완료'}.get(r.get('처리상태'),r.get('처리상태',''))}
+        if canceled:
+            actor=safe_str(r.get('취소자사번'))
+            record.update({'취소자':f'{names[actor]} ({actor})' if actor in names else actor,
+                           '취소일시':safe_str(r.get('취소일시')).replace('T',' ')[:19],
+                           '취소사유':r.get('취소사유','')})
+        if delegated:
+            target=safe_str(r.get('대리취소대상사번'))
+            record['대리업무 대상']=f'{names[target]} ({target})' if target in names else target
+        data.append(record)
+    return data
+
+
+def request_history_table(rows, *, height=250):
+    if not rows:
+        st.caption('신청 내역이 없습니다.');return
+    st.dataframe(pd.DataFrame(request_history_records(rows)),hide_index=True,use_container_width=True,height=height)
+
+
+def render_request_cancellations(user, rows, *, context='history'):
+    """Select complete pending request rows within the current department filter."""
+    permitted=request_cancel_departments(user)
+    candidates=[r for r in rows if request_cancel_allowed(r,user,departments_map=permitted)]
+    scope='현재 조회 중인 모든 부서' if user.get('권한','').upper()=='MASTER' else '현재 담당부서의 본인 신청'
+    st.caption(f'{scope} 중 승인 전 신청만 취소할 수 있습니다. 구매·수령이 진행된 건은 제외됩니다.')
+    if not candidates:
+        st.info('현재 조회 조건에서 취소할 수 있는 신청대기 건이 없습니다.');return
+    signature=(context,st.session_state.get('employee_id'),user.get('사번'),
+               st.session_state.get('hm_user_mode'),st.session_state.get('hm_acting_dept'),
+               [(r.get('신청ID'),*[safe_str(r.get(k)) for k in REQUEST_CANCEL_SNAPSHOT_FIELDS]) for r in candidates])
+    fingerprint=hashlib.sha256(str(signature).encode()).hexdigest()[:20]
+    prefix='hm_cancel_'+fingerprint
+    epoch_key=prefix+'_epoch'
+    def toggle_all():
+        st.session_state[epoch_key]=st.session_state.get(epoch_key,0)+1
+    all_selected=st.checkbox(f'취소 가능한 {len(candidates):,}건 전체선택',key=prefix+'_all',on_change=toggle_all)
+    records=request_history_records(candidates)
+    output=[{'선택':all_selected,**{k:row[k] for k in ('품명','규격','신청수량','단위','부서','신청자','신청일','비고')}} for row in records]
+    frame=pd.DataFrame(output)
+    edited=st.data_editor(frame,hide_index=True,use_container_width=True,height=320,row_height=32,num_rows='fixed',
+        disabled=[c for c in frame.columns if c!='선택'],
+        column_config={'선택':st.column_config.CheckboxColumn('선택',width=50),
+                       **{k:st.column_config.TextColumn(k,width=w) for k,w in
+                          {'품명':260,'규격':110,'신청수량':75,'단위':50,'부서':90,'신청자':80,'신청일':140,'비고':160}.items()}},
+        key=prefix+'_grid_'+str(st.session_state.get(epoch_key,0)))
+    picks=[r for r,chosen in zip(candidates,edited['선택'].tolist()) if chosen]
+    if not picks:
+        st.caption('취소할 신청을 선택하세요. 각 품목의 신청수량 전체가 취소됩니다.');return
+    st.markdown(f'**선택한 {len(picks):,}건을 취소합니다.**')
+    reason_kind=st.selectbox('취소 사유',['중복 신청','수량 착오','품목 선택 착오','사용 계획 변경','기타'],
+                           index=None,placeholder='취소 사유 선택',key=prefix+'_reason')
+    detail=st.text_input('상세 사유 (기타 선택 시 필수)',max_chars=250,key=prefix+'_detail')
+    reason=('기타: '+detail.strip() if reason_kind=='기타' else
+            (reason_kind or '')+(' · '+detail.strip() if detail.strip() else ''))
+    valid_reason=bool(reason_kind and (reason_kind!='기타' or detail.strip()))
+    confirmation=hashlib.sha256(str(([r['신청ID'] for r in picks],reason)).encode()).hexdigest()[:16]
+    confirmed=st.checkbox('선택한 품목과 신청수량을 확인했습니다.',key=prefix+'_confirm_'+confirmation)
+    st.caption('취소 후에는 신청대기 목록에서 제외되며, 전체 이력에 취소자·일시·사유가 남습니다.')
+    if st.button(f'선택한 {len(picks):,}건 신청취소',type='primary',disabled=not (confirmed and valid_reason),key=prefix+'_save'):
+        try:
+            count=cancel_pending_requests(user,picks,reason)
+        except (ValueError,PermissionError) as exc:
+            refresh();st.error(f'취소 중단: {exc}')
+        except Exception:
+            refresh();LOGGER.exception('Request cancellation result could not be confirmed')
+            st.error('취소 결과를 확인하지 못했습니다. 신청내역을 새로고침하여 상태를 확인해 주세요.')
+        else:
+            dialog_done(f'{count:,}건 신청취소 완료 · 전체 이력에서 확인할 수 있습니다.')
 
 
 @st.dialog('신청·처리 관리',width='large')
 def request_history_popup(user, current_dept=None):
-    master=user.get('권한','').upper()=='MASTER' and not st.session_state.get('preview_user')
+    master=(user.get('권한','').upper()=='MASTER' and not st.session_state.get('preview_user')
+            and not st.session_state.get('hm_user_mode'))
     deps=department_options(user)
-    if not deps:st.warning('담당부서가 없습니다.');return
+    if not deps and not master:st.warning('담당부서가 없습니다.');return
     options=['전체']+list(deps) if len(deps)>1 or master else list(deps)
     a,b=st.columns([1,3],vertical_alignment='bottom')
     dept=a.selectbox('업무부서',options,index=options.index(current_dept) if current_dept in options else 0,key='hm_history_dept_'+user['사번'])
@@ -1700,9 +1861,22 @@ def request_history_popup(user, current_dept=None):
     elif mode in ('승인하기','수령확인'):
         render_requests(user,department_code=code,task='승인' if mode=='승인하기' else '수령확인',context='history',compact=True)
     else:
-        if mode=='신청내역':rows=[r for r in rows if r.get('처리상태') in ('신청','승인','출고')]
-        st.caption(f'{len(rows):,}건 · 비고 및 출고수량 확인')
-        request_history_table(rows,height=360)
+        if mode=='신청내역':
+            rows=[r for r in rows if r.get('처리상태') in ('신청','승인','출고')]
+            cancel_mode=st.toggle('취소할 신청 선택',value=False,
+                                  key='hm_history_cancel_'+user['사번'],disabled=bool(st.session_state.get('preview_user')))
+            if cancel_mode:
+                render_request_cancellations(user,rows,context='history_'+safe_str(code))
+            else:
+                st.caption(f'{len(rows):,}건 · 비고 및 출고수량 확인')
+                request_history_table(rows,height=360)
+        else:
+            filters={'전체':None,'신청대기':('신청',),'수령대기':('승인','출고'),
+                     '수령완료':('수령완료',),'취소완료':(REQUEST_CANCEL_STATUS,),'반려':('반려',)}
+            choice=st.selectbox('이력 상태',list(filters),key='hm_history_status_'+user['사번'])
+            if filters[choice] is not None:rows=[r for r in rows if r.get('처리상태') in filters[choice]]
+            st.caption(f'{len(rows):,}건 · 취소된 신청도 원래 신청내용과 함께 보관됩니다.')
+            request_history_table(rows,height=360)
 
 
 def render_workspace_header(user):
@@ -2555,10 +2729,12 @@ def render_statistics(user):
     allowed=set(deps.values()) if dept=='전체' else {deps[dept]}
     _,items=catalog();_,req=load_requests();_,stock=load_inventory();_,mov=movement_rows(required=True)
     req=[r for r in req if r['부서코드'] in allowed];stock=[r for r in stock if r['부서코드'] in allowed];mov=[r for r in mov if r['부서코드'] in allowed]
-    balances=stock_totals(stock,req,mov);agg=defaultdict(lambda:[0,0,0])
+    balances=stock_totals(stock,req,mov);agg=defaultdict(lambda:[0,0,0,0])
     for r in req:
         k=(r['부서코드'],r['병원품목ID']);factor=posint(r.get('환산수량') or '1')
-        if start<=date_only(r['신청일'])<=end:agg[k][0]+=posint(r['신청수량'])*factor
+        if start<=date_only(r['신청일'])<=end:
+            index=3 if r.get('처리상태')==REQUEST_CANCEL_STATUS else 0
+            agg[k][index]+=posint(r['신청수량'])*factor
         if r['처리상태']=='수령완료' and start<=date_only(r.get('수령일',''))<=end:agg[k][1]+=posint(r.get('출고수량') or r['신청수량'])*factor
     for r in mov:
         if r['구분']=='사용' and start<=date_only(r['처리일시'])<=end:agg[(r['부서코드'],r['병원품목ID'])][2]-=int(r['변동수량'])
@@ -2567,11 +2743,11 @@ def render_statistics(user):
         item=lookup.get(k[1],{});x=agg[k]
         try:base=pack_details(item)[1]
         except ValueError:base=item.get('관리단위','')
-        out.append({'부서':names.get(k[0],k[0]),'품목ID':k[1],'품명':item.get('관리품명',''),'규격':item.get('관리규격',''),'기준단위':base,'신청량':x[0],'수령량':x[1],'사용량':x[2],'현재 보유량':balances.get(k,0)})
-    st.caption('기간 내 신청·수령·사용량 / 보유량은 현재 기준. 모든 수량은 품목별 재고기준단위로 환산합니다.')
-    df=pd.DataFrame(out,columns=['부서','품목ID','품명','규격','기준단위','신청량','수령량','사용량','현재 보유량'])
+        out.append({'부서':names.get(k[0],k[0]),'품목ID':k[1],'품명':item.get('관리품명',''),'규격':item.get('관리규격',''),'기준단위':base,'신청량':x[0],'취소량':x[3],'수령량':x[1],'사용량':x[2],'현재 보유량':balances.get(k,0)})
+    st.caption('신청량은 취소 제외, 취소량은 조회 기간에 신청한 건 중 현재 취소된 수량입니다(취소일 기준 아님). 수령·사용량은 각 처리일, 보유량은 현재 기준입니다. 모든 수량은 재고기준단위로 환산합니다.')
+    df=pd.DataFrame(out,columns=['부서','품목ID','품명','규격','기준단위','신청량','취소량','수령량','사용량','현재 보유량'])
     if grouping=='품목별 합계' and not df.empty:
-        df=df.groupby(['품목ID','품명','규격','기준단위'],as_index=False)[['신청량','수령량','사용량','현재 보유량']].sum()
+        df=df.groupby(['품목ID','품명','규격','기준단위'],as_index=False)[['신청량','취소량','수령량','사용량','현재 보유량']].sum()
     st.dataframe(df,hide_index=True,use_container_width=True,height=560)
     st.download_button('통계 CSV 다운로드',df.to_csv(index=False).encode('utf-8-sig'),'material_statistics.csv','text/csv')
 
