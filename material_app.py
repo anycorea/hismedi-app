@@ -80,6 +80,11 @@ def request_write_lock():
     """Serialize request state changes across sessions in this app process."""
     return RLock()
 
+@st.cache_resource(show_spinner=False)
+def catalog_write_lock():
+    """Share new-item ID allocation and catalog writes in this app process."""
+    return RLock()
+
 def colref(index):
     result=""
     while index:
@@ -765,48 +770,50 @@ def save_master_item_changes(selected, values, reason=''):
     changed = master_item_pending_changes(selected, values)
     if not changed:
         return {}
-    headers, rows = sheet_data('Hospital_Master')
-    require_columns(headers, list(changed), 'Hospital_Master')
-    item_id = safe_str(selected.get('병원품목ID'))
-    matches = [r for r in rows if safe_str(r.get('병원품목ID')) == item_id]
-    if not item_id or len(matches) != 1:
-        raise ValueError('품목 식별정보를 확인할 수 없습니다. 다시 조회해 주세요.')
-    current = matches[0]
-    pack_fields = {'관리단위', '재고기준단위', '관리단위당수량'}
-    checked_fields = set(changed)
-    if checked_fields & pack_fields:
-        checked_fields |= pack_fields & set(headers)
-    if reason.strip() and '비고' in headers:
-        checked_fields.add('비고')
-    if any(safe_str(current.get(k)) != safe_str(selected.get(k)) for k in checked_fields):
-        raise ValueError('수정하려는 항목이 다른 곳에서 변경되었습니다. 다시 조회한 후 저장해 주세요.')
-    candidate = {**current, **changed}
-    if not safe_str(candidate.get('관리품명')):
-        raise ValueError('품명을 입력해 주세요.')
-    if 'OCS_수가코드' in changed and changed['OCS_수가코드']:
-        code = changed['OCS_수가코드'].upper()
-        if any(safe_str(r.get('OCS_수가코드')).upper() == code
-               and safe_str(r.get('병원품목ID')) != item_id for r in rows):
-            raise ValueError('동일 OCS 수가코드가 다른 품목에 등록되어 있습니다.')
-    if set(changed) & pack_fields:
-        pack_details(candidate, strict=True)
-        _, stock = sheet_data('Hospital_Stock')
-        _, requests = sheet_data('Hospital_Request')
-        if any(safe_str(r.get('병원품목ID')) == item_id
-               for r in stock + requests + movement_rows()[1]):
-            raise ValueError('재고·신청·이동 이력이 있는 품목의 단위와 포장수량은 바로 변경할 수 없습니다. 기존 이력을 확인해 주세요.')
-    if reason.strip():
-        if '비고' not in headers:
-            raise ValueError('수정 사유를 저장할 비고 항목이 없습니다.')
-        note = safe_str(candidate.get('비고'))
-        changed['비고'] = (note + ' | ' if note else '') + '수정사유: ' + reason.strip()
-    if '수정자' in headers:
-        changed['수정자'] = st.session_state.employee_id
-    if '수정일' in headers:
-        changed['수정일'] = now()
-    must_master()
-    set_fields('Hospital_Master', current, changed, headers)
-    return changed
+    with catalog_write_lock():
+        headers, rows = sheet_data('Hospital_Master')
+        require_columns(headers, list(changed), 'Hospital_Master')
+        item_id = safe_str(selected.get('병원품목ID'))
+        matches = [r for r in rows if safe_str(r.get('병원품목ID')) == item_id]
+        if not item_id or len(matches) != 1:
+            raise ValueError('품목 식별정보를 확인할 수 없습니다. 다시 조회해 주세요.')
+        current = matches[0]
+        pack_fields = {'관리단위', '재고기준단위', '관리단위당수량'}
+        checked_fields = set(changed)
+        if checked_fields & pack_fields:
+            checked_fields |= pack_fields & set(headers)
+        if reason.strip() and '비고' in headers:
+            checked_fields.add('비고')
+        if any(safe_str(current.get(k)) != safe_str(selected.get(k)) for k in checked_fields):
+            raise ValueError('수정하려는 항목이 다른 곳에서 변경되었습니다. 다시 조회한 후 저장해 주세요.')
+        candidate = {**current, **changed}
+        if not safe_str(candidate.get('관리품명')):
+            raise ValueError('품명을 입력해 주세요.')
+        if 'OCS_수가코드' in changed and changed['OCS_수가코드']:
+            code = changed['OCS_수가코드'].upper()
+            if any(safe_str(r.get('OCS_수가코드')).upper() == code
+                   and safe_str(r.get('병원품목ID')) != item_id for r in rows):
+                raise ValueError('동일 OCS 수가코드가 다른 품목에 등록되어 있습니다.')
+        if set(changed) & pack_fields:
+            pack_details(candidate, strict=True)
+            _, stock = sheet_data('Hospital_Stock')
+            _, requests = sheet_data('Hospital_Request')
+            if any(safe_str(r.get('병원품목ID')) == item_id
+                   for r in stock + requests + movement_rows()[1]):
+                raise ValueError('재고·신청·이동 이력이 있는 품목의 단위와 포장수량은 바로 변경할 수 없습니다. 기존 이력을 확인해 주세요.')
+        if reason.strip():
+            if '비고' not in headers:
+                raise ValueError('수정 사유를 저장할 비고 항목이 없습니다.')
+            note = safe_str(candidate.get('비고'))
+            changed['비고'] = (note + ' | ' if note else '') + '수정사유: ' + reason.strip()
+        if '수정자' in headers:
+            changed['수정자'] = st.session_state.employee_id
+        if '수정일' in headers:
+            changed['수정일'] = now()
+        must_master()
+        set_fields('Hospital_Master', current, changed, headers)
+        return changed
+
 
 def render_master_item_fields(item, fields, *, raw_names=False):
     records = []
@@ -2340,6 +2347,429 @@ def registration_rows(name):
     return sheet_data(name)
 
 
+# Clipboard-only bulk registration. These helpers use the existing app's
+# authorization, Google Sheets, unit conversion, and catalogue lock helpers.
+BULK_ITEM_COLUMNS = {
+    '관리품명 (OCS 품명)': '관리품명',
+    '관리규격': '관리규격',
+    '관리단위': '관리단위',
+    '단위당수량': '관리단위당수량',
+    '대분류': '대분류',
+    '중분류': '중분류',
+    '업체제품명': '업체_제품명',
+    '주요사용부서': '부서명',
+    '비고': '비고',
+}
+BULK_ITEM_MAX_ROWS = 500
+BULK_ITEM_MAX_TEXT_BYTES = 2_000_000
+BULK_ITEM_MAX_CELL_CHARS = 20_000
+BULK_ITEM_BATCH_CANDIDATE_LIMIT = 5
+BULK_ITEM_REQUIRED_HEADERS = (
+    '병원품목ID', '관리품명', '관리규격', '관리단위', '관리단위당수량',
+    '사용여부', 'Hira_코드', 'Hira_상한금액', 'OCS_수가코드', 'OCS_표준코드',
+    '대분류', '중분류',
+)
+BULK_ITEM_OPTIONAL_HEADERS = (
+    '업체_제품명', '부서명', '비고', '재고기준단위', 'OCS_한글명',
+    '등록자', '수정자', '등록일', '수정일', '일괄등록ID', '일괄등록행ID',
+)
+BULK_ITEM_CANDIDATE_FIELDS = (
+    '병원품목ID', '관리품명', '관리규격', '관리단위', '관리단위당수량',
+    '재고기준단위', '대분류', '중분류', '업체_제품명', '부서명', '사용여부',
+    'OCS_수가코드', 'OCS_표준코드', 'Hira_코드',
+)
+
+
+def _bulk_header_field(value):
+    """Return an input field, the ignored row-number marker, or None."""
+    label = safe_str(value).casefold().replace('\ufeff', '')
+    label = label.replace('필수', '').replace('선택', '')
+    label = re.sub(r'[\s_*·:：()（）\[\].]+', '', label)
+    aliases = {
+        '관리품명ocs품명': '관리품명', '관리품명': '관리품명', 'ocs품명': '관리품명',
+        '관리규격': '관리규격', '규격': '관리규격',
+        '관리단위': '관리단위', '단위': '관리단위',
+        '단위당수량': '관리단위당수량', '관리단위당수량': '관리단위당수량',
+        '대분류': '대분류', '중분류': '중분류',
+        '업체제품명': '업체_제품명', '주요사용부서': '부서명', '부서명': '부서명',
+        '비고': '비고', '재고기준단위': '재고기준단위',
+        'no': '_number', '번호': '_number', '순번': '_number', '#': '_number',
+    }
+    return aliases.get(label)
+
+
+def parse_bulk_item_text(text):
+    """Read copied TSV cells, keeping quoted newlines, blanks, and source rows."""
+    import csv
+    import io
+    import uuid
+
+    if not isinstance(text, str):
+        raise ValueError('구글시트에서 복사한 표를 붙여넣어 주세요.')
+    if len(text.encode('utf-8')) > BULK_ITEM_MAX_TEXT_BYTES:
+        raise ValueError('붙여넣기 내용이 너무 큽니다. 최대 2 MB씩 나누어 등록하세요.')
+    reader = csv.reader(io.StringIO(text.lstrip('\ufeff'), newline=''), delimiter='\t', strict=True)
+    columns = None
+    header_present = False
+    output = []
+    try:
+        while True:
+            source_row = reader.line_num + 1
+            try:
+                raw_cells = next(reader)
+            except StopIteration:
+                break
+            if any(len(cell) > BULK_ITEM_MAX_CELL_CHARS for cell in raw_cells):
+                raise ValueError(f'{source_row}행: 한 셀은 최대 {BULK_ITEM_MAX_CELL_CHARS:,}자까지 입력할 수 있습니다.')
+            cells = [safe_str(cell) for cell in raw_cells]
+            if not any(cells):
+                continue
+            header_fields = [_bulk_header_field(cell) for cell in cells]
+            recognised = sum(field is not None and field != '_number' for field in header_fields)
+            looks_like_header = '관리품명' in header_fields and (recognised > 1 or len(header_fields) == 1)
+            if columns is None:
+                if looks_like_header:
+                    unknown = [cell or '(빈 헤더)' for cell, field in zip(cells, header_fields) if field is None]
+                    if unknown:
+                        raise ValueError('알 수 없는 붙여넣기 헤더: ' + ', '.join(unknown))
+                    if len(set(header_fields)) != len(header_fields):
+                        raise ValueError('붙여넣기 헤더에 같은 항목이 두 번 포함되어 있습니다.')
+                    columns = header_fields
+                    header_present = True
+                    continue
+                columns = list(BULK_ITEM_COLUMNS.values())
+                # Numeric material names in normal nine-column rows are retained.
+                if len(cells) == len(columns) + 1 and (re.fullmatch(r'[1-9]\d*', cells[0]) or cells[0].casefold() in ('예시', 'example')):
+                    columns = ['_number'] + columns
+            elif looks_like_header and all(field is not None for field in header_fields):
+                raise ValueError(f'{source_row}행: 데이터 중간에 헤더가 다시 포함되어 있습니다. 반복 헤더를 삭제하세요.')
+            if len(cells) != len(columns):
+                raise ValueError(f'{source_row}행: 열이 {len(cells)}개입니다. {len(columns)}개 열을 빈 셀까지 포함하여 다시 복사하세요.')
+            if '_number' in columns:
+                number_index = columns.index('_number')
+                number = cells[number_index]
+                if number.casefold() in ('예시', 'example'):
+                    continue
+                if not any(cell for index, cell in enumerate(cells) if index != number_index):
+                    continue
+                if not header_present and not re.fullmatch(r'[1-9]\d*', number):
+                    raise ValueError(f'{source_row}행: 헤더 없는 번호 열에는 양의 정수를 사용하세요.')
+            fields = {field: '' for field in BULK_ITEM_COLUMNS.values()}
+            for field, cell in zip(columns, cells):
+                if field != '_number':
+                    fields[field] = cell
+            fields['_bulk_id'] = uuid.uuid4().hex
+            fields['_source_row'] = source_row
+            output.append(fields)
+            if len(output) > BULK_ITEM_MAX_ROWS:
+                raise ValueError(f'한 번에 최대 {BULK_ITEM_MAX_ROWS}개 품목까지 붙여넣을 수 있습니다.')
+    except csv.Error as exc:
+        raise ValueError('표의 따옴표 또는 줄바꿈 형식을 읽지 못했습니다. 셀 범위를 다시 복사해 주세요.') from exc
+    return output
+
+
+def _bulk_normalise_departments(value, department_rows):
+    """Accept current active department names/codes; do not infer a default."""
+    tokens = [token.strip() for token in re.split(r'[,，;\r\n]', safe_str(value)) if token.strip()]
+    if not tokens:
+        return '', [], ['주요사용부서 미지정: 부서별 사용품목에 표시하려면 부서를 지정하세요.']
+    aliases = {}
+    for row in department_rows:
+        if not active(row.get('사용여부')):
+            continue
+        name = safe_str(row.get('부서명'))
+        if not name:
+            continue
+        for alias in (name, safe_str(row.get('부서코드'))):
+            if alias:
+                aliases.setdefault(alias.casefold(), set()).add(name)
+    names, errors, warnings = [], [], []
+    all_selected = False
+    for token in tokens:
+        if normalize(token) in {'전부서', '전체부서', '모든부서', '전체'}:
+            all_selected = True
+            continue
+        matches = aliases.get(token.casefold(), set())
+        if len(matches) != 1:
+            errors.append(f"주요사용부서 '{token}': {'이름 또는 코드가 중복되어 있습니다' if matches else '현재 사용 중인 부서명 또는 부서코드가 아닙니다'}.")
+            continue
+        name = next(iter(matches))
+        if name not in names:
+            names.append(name)
+    if all_selected:
+        if names:
+            warnings.append('전부서와 개별 부서가 함께 입력되어 전부서로 등록됩니다.')
+        return '전부서', errors, warnings
+    return ', '.join(names), errors, warnings
+
+
+def _bulk_item_fields(row, department_rows):
+    """Canonical editable values plus explicit code-less registration defaults."""
+    fields = {field: safe_str(row.get(field)) for field in BULK_ITEM_COLUMNS.values()}
+    fields['재고기준단위'] = safe_str(row.get('재고기준단위')).upper()
+    fields['관리단위'] = fields['관리단위'].upper()
+    errors, warnings = [], []
+    for field, value in fields.items():
+        if len(value) > BULK_ITEM_MAX_CELL_CHARS:
+            errors.append(f'{field}: 한 셀은 최대 {BULK_ITEM_MAX_CELL_CHARS:,}자까지 입력할 수 있습니다.')
+    if not fields['관리품명']:
+        errors.append('관리품명(OCS 품명)은 필수입니다.')
+    elif not normalize(fields['관리품명']):
+        errors.append('관리품명에는 한글, 영문 또는 숫자를 포함해 주세요.')
+    for field in ('OCS_수가코드', 'OCS_표준코드', 'Hira_코드'):
+        if safe_str(row.get(field)):
+            errors.append('OCS/HIRA 코드가 있는 품목은 개별 신규등록을 이용하세요.')
+            break
+
+    unit = fields['관리단위']
+    raw_factor = fields['관리단위당수량']
+    factor = None
+    if raw_factor:
+        try:
+            if not re.fullmatch(r'(?:[1-9]\d*|[1-9]\d{0,2}(?:,\d{3})+)', raw_factor):
+                raise ValueError('잘못된 정수 또는 쉼표 표기')
+            factor = posint(raw_factor)
+            fields['관리단위당수량'] = str(factor)
+        except ValueError:
+            errors.append('단위당수량은 1부터 100,000,000까지의 정수로 입력하세요.')
+    elif unit in ('BOX', 'PACK', 'BAG', 'CASE', 'SET', 'KIT', 'ROLL'):
+        errors.append('포장단위 품목은 단위당수량을 직접 입력해야 합니다. 빈 값을 1로 처리하지 않습니다.')
+    elif unit:
+        factor = 1
+        fields['관리단위당수량'] = '1'
+
+    if not unit:
+        if fields['재고기준단위'] or (factor is not None and factor != 1):
+            errors.append('관리단위 없이 단위당수량 환산 또는 재고기준단위를 지정할 수 없습니다.')
+        warnings.append('관리단위 미지정: 기초등록은 가능하며 신청·재고처리 전에 단위 설정이 필요합니다.')
+    elif factor is not None:
+        try:
+            if factor > 1 and fields['재고기준단위'] == unit:
+                raise ValueError('단위당수량이 1보다 크면 재고기준단위를 관리단위와 다르게 지정하세요.')
+            # Reuse existing conversion rules, including boxed-unit EA inference.
+            _, base, checked_factor = pack_details(fields, strict=True)
+            fields['재고기준단위'] = base
+            fields['관리단위당수량'] = str(checked_factor)
+        except ValueError as exc:
+            errors.append(safe_str(exc))
+
+    departments_value, dept_errors, dept_warnings = _bulk_normalise_departments(fields['부서명'], department_rows)
+    fields['부서명'] = departments_value
+    errors.extend(dept_errors)
+    warnings.extend(dept_warnings)
+    fields.update({'사용여부': 'Y', 'OCS_수가코드': '', 'OCS_표준코드': '',
+                   'Hira_코드': '', 'Hira_상한금액': '', 'OCS_한글명': fields['관리품명']})
+    return fields, errors, warnings
+
+
+def review_bulk_items(rows, master_rows, department_rows):
+    """Review only the selected rows. All existing items, including N, are compared."""
+    from difflib import SequenceMatcher
+
+    rows = list(rows)
+    master_rows = list(master_rows)
+    department_rows = list(department_rows)
+    if len(rows) > BULK_ITEM_MAX_ROWS:
+        raise ValueError(f'한 번에 최대 {BULK_ITEM_MAX_ROWS}개 품목까지 등록할 수 있습니다.')
+    existing_by_name = {}
+    for record in master_rows:
+        name = normalize(record.get('관리품명'))
+        if name:
+            existing_by_name.setdefault(name, []).append(record)
+    similar_by_name = {}
+    snapshots = {}
+    reviews = []
+    ids = [safe_str(row.get('_bulk_id')) for row in rows]
+    for offset, row in enumerate(rows, 1):
+        fields, errors, warnings = _bulk_item_fields(row, department_rows)
+        row_id = safe_str(row.get('_bulk_id'))
+        if not row_id or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', row_id) or ids.count(row_id) != 1:
+            errors.append('붙여넣기 행 식별자가 없거나 중복되었습니다. 표를 다시 불러오세요.')
+        review = {'row_id': row_id, 'source_row': row.get('_source_row', offset),
+                  'fields': fields, 'errors': errors, 'warnings': warnings, 'candidates': [],
+                  'batch_exact_count': 0, 'batch_variant_count': 0}
+        name, spec = normalize(fields['관리품명']), normalize(fields['관리규격'])
+        if name not in similar_by_name:
+            similar = []
+            for existing_name, records in existing_by_name.items():
+                if name == existing_name or min(len(name), len(existing_name)) < 4:
+                    continue
+                matcher = SequenceMatcher(None, name, existing_name, autojunk=False)
+                if name in existing_name or existing_name in name or (
+                    matcher.real_quick_ratio() >= .72 and matcher.quick_ratio() >= .72 and matcher.ratio() >= .72
+                ):
+                    similar.extend(records)
+            similar_by_name[name] = similar
+        for record in existing_by_name.get(name, []) + similar_by_name[name]:
+            same_name = name == normalize(record.get('관리품명'))
+            exact = same_name and spec == normalize(record.get('관리규격'))
+            identity = id(record)
+            if identity not in snapshots:
+                snapshots[identity] = {field: safe_str(record.get(field)) for field in BULK_ITEM_CANDIDATE_FIELDS}
+            snapshot = snapshots[identity]
+            review['candidates'].append({
+                'kind': 'existing_exact' if exact else ('existing_variant' if same_name else 'existing_similar'),
+                'item_id': snapshot['병원품목ID'], 'name': snapshot['관리품명'],
+                'spec': snapshot['관리규격'], 'unit': snapshot['관리단위'],
+                'enabled': snapshot['사용여부'], 'snapshot': snapshot,
+            })
+        exacts = [candidate['item_id'] or '(ID 없음)' for candidate in review['candidates']
+                  if candidate['kind'] == 'existing_exact']
+        variants = [candidate['item_id'] or '(ID 없음)' for candidate in review['candidates']
+                    if candidate['kind'] == 'existing_variant']
+        similar = [candidate['item_id'] or '(ID 없음)' for candidate in review['candidates']
+                   if candidate['kind'] == 'existing_similar']
+        if exacts:
+            errors.append('기존 동일 품명·규격이 있습니다(사용중지 포함): ' + ', '.join(exacts) + '. 개별 신규등록에서 확인하세요.')
+        if variants:
+            warnings.append('기존에 같은 품명·다른 규격이 있습니다: ' + ', '.join(variants) + '. 규격을 확인하세요.')
+        if similar:
+            warnings.append('기존에 유사한 품명이 있습니다: ' + ', '.join(similar) + '. 실제로 다른 품목인지 확인하세요.')
+        reviews.append(review)
+
+    # Only rows the caller selected for this save participate in batch duplicates.
+    for review in reviews:
+        name, spec = normalize(review['fields']['관리품명']), normalize(review['fields']['관리규격'])
+        if not name:
+            continue
+        exact_rows, variant_rows = [], []
+        for other in reviews:
+            if other is review or normalize(other['fields']['관리품명']) != name:
+                continue
+            exact = spec == normalize(other['fields']['관리규격'])
+            (exact_rows if exact else variant_rows).append(str(other['source_row']))
+            counter = 'batch_exact_count' if exact else 'batch_variant_count'
+            review[counter] += 1
+            # Every selected row is bound by the signature below. Only a small
+            # sample is copied into the comparison display to avoid N² tables.
+            if review[counter] <= BULK_ITEM_BATCH_CANDIDATE_LIMIT:
+                review['candidates'].append({
+                    'kind': 'batch_exact' if exact else 'batch_variant',
+                    'row_id': other['row_id'], 'source_row': other['source_row'],
+                    'name': other['fields']['관리품명'], 'spec': other['fields']['관리규격'],
+                    'unit': other['fields']['관리단위'],
+                    'snapshot': {field: other['fields'].get(field, '') for field in BULK_ITEM_CANDIDATE_FIELDS},
+                })
+        def row_references(values):
+            return ', '.join(values[:20]) + (f' 외 {len(values) - 20}행' if len(values) > 20 else '')
+        if exact_rows:
+            review['errors'].append('선택한 표 안에 동일 품명·규격이 있습니다: 원본 ' + row_references(exact_rows) + '행. 한 행만 선택하세요.')
+        if variant_rows:
+            review['warnings'].append('선택한 표 안에 같은 품명·다른 규격이 있습니다: 원본 ' + row_references(variant_rows) + '행.')
+        review['candidates'].sort(key=lambda candidate: (
+            candidate['kind'], candidate.get('item_id', ''), candidate.get('row_id', ''),
+            candidate['name'], candidate['spec'],
+        ))
+    return reviews
+
+
+def build_bulk_review_signature(reviews):
+    """Bind the selected inputs and their current duplicate-candidate snapshots."""
+    import hashlib
+    import json
+
+    payload = [{key: review[key] for key in ('row_id', 'source_row', 'fields', 'errors', 'warnings', 'candidates')}
+               for review in reviews]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                     separators=(',', ':'), default=str).encode('utf-8')).hexdigest()
+
+
+def _bulk_require_master():
+    must_master()
+    require_real_session_write()
+    if st.session_state.get('forced_change') or st.session_state.get('hm_user_mode'):
+        raise PermissionError('MASTER 본인 업무 화면에서 등록하세요.')
+    if not safe_str(st.session_state.get('employee_id')):
+        raise PermissionError('로그인 정보를 확인한 뒤 다시 등록하세요.')
+
+
+def save_bulk_registration(rows, reviewed_signature, batch_id):
+    """Append one reviewed batch; never retry a possibly committed network write."""
+    _bulk_require_master()
+    rows = [dict(row) for row in rows]
+    if not rows or len(rows) > BULK_ITEM_MAX_ROWS:
+        raise ValueError(f'등록할 품목을 1개부터 {BULK_ITEM_MAX_ROWS}개까지 선택하세요.')
+    batch_id = safe_str(batch_id)
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', batch_id):
+        raise ValueError('일괄등록 식별자가 올바르지 않습니다. 붙여넣기 작업을 다시 시작하세요.')
+    row_ids = [safe_str(row.get('_bulk_id')) for row in rows]
+    if len(set(row_ids)) != len(row_ids) or any(not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', row_id) for row_id in row_ids):
+        raise ValueError('붙여넣기 행 식별자가 없거나 중복되었습니다. 표를 다시 불러오세요.')
+
+    with catalog_write_lock():
+        _bulk_require_master()
+        headers, master_rows = sheet_data('Hospital_Master')
+        require_columns(headers, BULK_ITEM_REQUIRED_HEADERS, 'Hospital_Master')
+        live_ids = [safe_str(record.get('병원품목ID')) for record in master_rows]
+        if any(not item_id for item_id in live_ids) or len(set(live_ids)) != len(live_ids):
+            raise ValueError('Hospital_Master에 품목ID가 없거나 중복된 행이 있습니다. 기존 데이터를 정리한 뒤 다시 등록하세요.')
+        department_headers, department_rows = sheet_data('Dept')
+        require_columns(department_headers, DEPT_REQUIRED, 'Dept')
+
+        committed = [record for record in master_rows if safe_str(record.get('일괄등록ID')) == batch_id]
+        if committed:
+            committed_ids = [safe_str(record.get('일괄등록행ID')) for record in committed]
+            if len(committed_ids) != len(row_ids) or set(committed_ids) != set(row_ids) or len(set(committed_ids)) != len(committed_ids):
+                raise ValueError('이 일괄등록의 일부 또는 다른 행이 이미 저장되었습니다. 등록 결과를 확인한 뒤 새 작업으로 진행하세요.')
+            by_row = {safe_str(record.get('일괄등록행ID')): record for record in committed}
+            # Compare canonical inputs, not duplicate review against the rows this
+            # same batch already created. A response lost after commit is safe.
+            for row in rows:
+                fields, field_errors, _ = _bulk_item_fields(row, department_rows)
+                record = by_row[safe_str(row.get('_bulk_id'))]
+                if field_errors or not safe_str(record.get('병원품목ID')) or any(safe_str(record.get(field)) != value for field, value in fields.items()):
+                    raise ValueError('이 일괄등록의 저장값과 현재 입력이 다릅니다. 등록 결과를 확인하고 기존 품목에서 수정하세요.')
+            refresh()
+            return [{'row_id': row_id, 'iid': safe_str(by_row[row_id]['병원품목ID'])} for row_id in row_ids]
+
+        reviews = review_bulk_items(rows, master_rows, department_rows)
+        errors = [(review['source_row'], error) for review in reviews for error in review['errors']]
+        if errors:
+            shown = '\n'.join(f'원본 {source_row}행: {error}' for source_row, error in errors[:10])
+            if len(errors) > 10:
+                shown += f'\n외 {len(errors) - 10}건. 검토표에서 모두 수정하세요.'
+            raise ValueError(shown)
+        if not reviewed_signature or build_bulk_review_signature(reviews) != reviewed_signature:
+            raise ValueError('선택한 입력 또는 기존품목 비교 내용이 변경되었습니다. 검토를 다시 실행한 뒤 등록하세요.')
+
+        new_headers = list(headers)
+        new_headers.extend(field for field in BULK_ITEM_OPTIONAL_HEADERS if field not in new_headers)
+        stamp = now()
+        employee_id = safe_str(st.session_state.get('employee_id'))
+        first_id = next_id(master_rows)
+        first_number = int(first_id[1:])
+        appended = []
+        result = []
+        for offset, review in enumerate(reviews):
+            iid = 'H' + str(first_number + offset).zfill(4)
+            fields = dict(review['fields'])
+            fields.update({'병원품목ID': iid, '등록자': employee_id, '수정자': employee_id,
+                           '등록일': stamp, '수정일': stamp, '일괄등록ID': batch_id,
+                           '일괄등록행ID': review['row_id']})
+            appended.append([safe_str(fields.get(header)) for header in new_headers])
+            result.append({'row_id': review['row_id'], 'iid': iid})
+
+        start_row = max((int(record.get('_row', index + 2)) for index, record in enumerate(master_rows)), default=1) + 1
+        end_row = start_row + len(appended) - 1
+        worksheet = ws('Hospital_Master')
+        _bulk_require_master()
+        # Validation and stale-review checks finish before any grid or value write.
+        if len(new_headers) > worksheet.col_count:
+            worksheet.add_cols(len(new_headers) - worksheet.col_count)
+        if end_row > worksheet.row_count:
+            worksheet.add_rows(end_row - worksheet.row_count)
+        operations = []
+        if len(new_headers) != len(headers):
+            operations.append({'range': f'{colref(len(headers) + 1)}1:{colref(len(new_headers))}1',
+                               'values': [new_headers[len(headers):]]})
+        operations.append({'range': f'A{start_row}:{colref(len(new_headers))}{end_row}', 'values': appended})
+        # A single RAW values batch writes the new optional headers and all rows;
+        # existing rows and unknown columns are not rewritten. Do not retry here.
+        worksheet.batch_update(operations, value_input_option='RAW')
+        refresh()
+        return result
+
+
 def save_registration(fields, chosen, *, force=False, reason='', reviewed_signature=''):
     must_master()
     if st.session_state.get('forced_change') or st.session_state.get('hm_user_mode'):
@@ -2358,23 +2788,25 @@ def save_registration(fields, chosen, *, force=False, reason='', reviewed_signat
     else:
         # Preserve existing material workflow for items without a HIRA code.
         fields['Hira_코드'] = ''
-    headers, rows = registration_rows('Hospital_Master')
-    required = {'병원품목ID','관리품명','관리규격','관리단위','관리단위당수량','사용여부','Hira_코드','Hira_상한금액','OCS_수가코드','OCS_표준코드','대분류','중분류'}
-    if not required.issubset(headers): raise ValueError('Hospital_Master 필수 헤더를 확인하세요.')
-    if not safe_str(fields.get('관리품명')): raise ValueError('관리품명(OCS 품명)을 입력하세요.')
-    if fields.get('관리단위'): pack_details(fields, strict=True)
-    elif str(fields.get('관리단위당수량','1'))!='1' or fields.get('재고기준단위'): raise ValueError('관리단위 없이 포장환산을 지정할 수 없습니다.')
-    candidates = registration_candidates(rows, live, fields)
-    if comparison_signature(candidates)!=reviewed_signature: raise ValueError('기존 등록품목 목록이 변경되었습니다. 비교표를 다시 확인하세요.')
-    if any(x[3] for x in candidates): raise ValueError('동일 OCS 수가코드가 이미 등록되어 있습니다. 신규 수가코드를 입력하세요.')
-    if any(x[4] for x in candidates) and not force: raise ValueError('동일 관리품명·규격이 있습니다. 신규등록이 필요하면 강제등록을 선택하세요.')
-    if force and (not reason.strip() or '비고' not in headers): raise ValueError('강제등록 사유 및 Hospital_Master 비고 컬럼을 확인하세요.')
-    if force: fields['비고'] = (fields.get('비고','')+' | ' if fields.get('비고') else '')+'[강제등록] '+reason.strip()
-    must_master()
-    stamp=now(); eid=st.session_state.employee_id; iid=next_id(rows)
-    fields={**fields,**official_fields,'병원품목ID':iid,'OCS_한글명':fields['관리품명'],'등록자':eid,'수정자':eid,'등록일':stamp,'수정일':stamp}
-    append_fields('Hospital_Master',fields,headers)
-    return iid
+    with catalog_write_lock():
+        headers, rows = registration_rows('Hospital_Master')
+        required = {'병원품목ID','관리품명','관리규격','관리단위','관리단위당수량','사용여부','Hira_코드','Hira_상한금액','OCS_수가코드','OCS_표준코드','대분류','중분류'}
+        if not required.issubset(headers): raise ValueError('Hospital_Master 필수 헤더를 확인하세요.')
+        if not safe_str(fields.get('관리품명')): raise ValueError('관리품명(OCS 품명)을 입력하세요.')
+        if fields.get('관리단위'): pack_details(fields, strict=True)
+        elif str(fields.get('관리단위당수량','1'))!='1' or fields.get('재고기준단위'): raise ValueError('관리단위 없이 포장환산을 지정할 수 없습니다.')
+        candidates = registration_candidates(rows, live, fields)
+        if comparison_signature(candidates)!=reviewed_signature: raise ValueError('기존 등록품목 목록이 변경되었습니다. 비교표를 다시 확인하세요.')
+        if any(x[3] for x in candidates): raise ValueError('동일 OCS 수가코드가 이미 등록되어 있습니다. 신규 수가코드를 입력하세요.')
+        if any(x[4] for x in candidates) and not force: raise ValueError('동일 관리품명·규격이 있습니다. 신규등록이 필요하면 강제등록을 선택하세요.')
+        if force and (not reason.strip() or '비고' not in headers): raise ValueError('강제등록 사유 및 Hospital_Master 비고 컬럼을 확인하세요.')
+        if force: fields['비고'] = (fields.get('비고','')+' | ' if fields.get('비고') else '')+'[강제등록] '+reason.strip()
+        must_master()
+        stamp=now(); eid=st.session_state.employee_id; iid=next_id(rows)
+        fields={**fields,**official_fields,'병원품목ID':iid,'OCS_한글명':fields['관리품명'],'등록자':eid,'수정자':eid,'등록일':stamp,'수정일':stamp}
+        append_fields('Hospital_Master',fields,headers)
+        return iid
+
 
 def render_registration_search(direct=False):
     with st.form('reg_search'):
@@ -2424,8 +2856,224 @@ def render_registration_official(selected):
     st.caption('A=50% · B=80% · E=90% · F=95% · Y=해당 · N=해당 안 됨 · 공란/미제공=미확인')
 
 
+def bulk_registration_rerun():
+    """Keep registration open for draft edits; support non-dialog callers as well."""
+    try:
+        st.rerun(scope='fragment')
+    except (TypeError, st.errors.StreamlitAPIException):
+        st.rerun()
+
+
+def bulk_registration_result(expected, batch_id):
+    """Read-only reconciliation after an uncertain save response."""
+    must_master()
+    _,rows=sheet_data('Hospital_Master')
+    result=[]
+    for review in expected:
+        matches=[r for r in rows if safe_str(r.get('일괄등록ID'))==batch_id
+                 and safe_str(r.get('일괄등록행ID'))==review['row_id']]
+        if len(matches)>1:raise ValueError('같은 등록표식이 중복되어 있습니다. 등록된 품목을 확인해 주세요.')
+        if not matches:continue
+        row=matches[0]
+        if not safe_str(row.get('병원품목ID')) or any(safe_str(row.get(k))!=safe_str(v) for k,v in review['fields'].items()):
+            raise ValueError('등록된 품목의 내용이 검토 내용과 다릅니다. 품목상세에서 확인해 주세요.')
+        result.append({'row_id':review['row_id'],'iid':row['병원품목ID']})
+    if result and len(result)!=len(expected):
+        raise ValueError('일부 품목의 등록만 확인되었습니다. 추가 등록 전에 현재 등록목록을 확인해 주세요.')
+    return result
+
+
+def render_bulk_registration():
+    must_master()
+    if st.session_state.get('forced_change'):
+        st.warning('비밀번호 변경을 마친 후 등록해 주세요.');return
+    prefix='hm_bulk_'+safe_str(st.session_state.get('employee_id'))
+    draft=st.session_state.setdefault(prefix,{'rows':[],'epoch':0,'batch_id':uuid.uuid4().hex,'review':None,'saved':[]})
+    fields=list(BULK_ITEM_COLUMNS.values())+['재고기준단위']
+    labels={value:key for key,value in BULK_ITEM_COLUMNS.items()}
+    labels['재고기준단위']='재고기준단위 (필요 시)'
+
+    def change_rows(rows):
+        draft['rows']=rows;draft['epoch']+=1;draft['review']=None
+
+    def finish_save(result, current_rows):
+        saved_ids={r['row_id'] for r in result}
+        names={r['_bulk_id']:safe_str(r.get('관리품명')) for r in current_rows}
+        draft['saved']=[{'품목ID':r['iid'],'관리품명':names.get(r['row_id'],'')} for r in result]
+        change_rows([r for r in current_rows if r['_bulk_id'] not in saved_ids])
+        draft['batch_id']=uuid.uuid4().hex
+        draft.pop('pending_save',None)
+        refresh()
+        st.session_state['hm_notice']=f'{len(result):,}개 품목 일괄등록 완료'
+
+    st.caption('OCS·HIRA 코드가 없는 품목을 여러 개 등록합니다. 코드가 있는 품목은 개별 등록을 이용하세요.')
+    pending=draft.get('pending_save')
+    if pending:
+        st.warning('직전 저장 응답을 확인하지 못했습니다. 등록 결과를 먼저 확인해 주세요.')
+        if st.button('등록 결과 확인',key=prefix+'_reconcile',type='primary'):
+            try:
+                result=bulk_registration_result(pending['reviews'],draft['batch_id'])
+                if result:
+                    finish_save(result,pending['current_rows'])
+                else:
+                    draft.pop('pending_save',None);draft['review']=None
+                    draft['message']='해당 등록 건은 조회되지 않았습니다. 내용을 다시 검토한 후 같은 목록으로 등록해 주세요.'
+                bulk_registration_rerun()
+            except (ValueError,PermissionError) as exc:st.error(str(exc))
+            except Exception:
+                LOGGER.exception('Bulk registration result lookup failed')
+                st.error('등록 결과를 조회하지 못했습니다. 연결 상태를 확인한 뒤 다시 조회해 주세요.')
+        return
+
+    if draft.pop('message',''):
+        st.info('저장된 품목이 확인되지 않았습니다. 현재 목록을 다시 검토한 후 등록할 수 있습니다.')
+    if draft['saved']:
+        st.success(f"최근 {len(draft['saved']):,}개 품목 등록 완료")
+        with st.expander('등록된 품목ID 확인'):
+            st.dataframe(pd.DataFrame(draft['saved']),hide_index=True,use_container_width=True)
+    st.markdown('#### ① 구글시트 데이터 붙여넣기')
+    st.caption('관리품명부터 비고까지 9개 열의 실제 품목 행을 복사하세요. 상단 안내와 예시 행은 제외하세요. 최대 500행입니다.')
+    pasted=st.text_area('표 붙여넣기',height=130,max_chars=500000,key=prefix+'_paste',
+                       placeholder='관리품명 → 관리규격 → 관리단위 → 단위당 수량 → 대분류 → 중분류 → 업체 제품명 → 주요 사용부서 → 비고')
+    if draft['rows']:st.caption('다시 불러오면 현재 검토표를 새 내용으로 교체합니다.')
+    if st.button('품목 불러오기',key=prefix+'_parse',disabled=not pasted.strip()):
+        try:
+            parsed=parse_bulk_item_text(pasted)
+            if not parsed:raise ValueError('불러올 품목이 없습니다. 실제 품목 행을 복사해 주세요.')
+            change_rows([{**row,'_selected':True} for row in parsed])
+            draft['batch_id']=uuid.uuid4().hex;draft['saved']=[]
+            bulk_registration_rerun()
+        except ValueError as exc:st.error(str(exc))
+    if not draft['rows']:return
+
+    st.markdown('#### ② 표에서 수정하고 등록할 품목 선택')
+    st.caption('수량 일부나 규격이 다르면 행을 복제해 나누세요. BOX의 포장수량 공란은 확인이 필요합니다.')
+    rows=draft['rows']
+    table=pd.DataFrame([{'선택':bool(r.get('_selected',True)),**{field:safe_str(r.get(field)) for field in fields}} for r in rows])
+    config={'선택':st.column_config.CheckboxColumn('선택',width=50)}
+    for field in fields:
+        width=280 if field=='관리품명' else (200 if field=='비고' else 150 if field=='재고기준단위' else 110)
+        hint='BOX/PACK은 EA로 자동 환산합니다. SET 등 복합 단위는 실제 재고기준단위를 입력하세요.' if field=='재고기준단위' else None
+        config[field]=st.column_config.TextColumn(labels[field],width=width,help=hint)
+    edited=st.data_editor(table,hide_index=True,use_container_width=True,height=350,row_height=32,num_rows='fixed',
+                          column_config=config,key=prefix+'_editor_'+str(draft['epoch']))
+    current=[]
+    for original,values in zip(rows,edited.to_dict('records')):
+        clean={k:('' if v is None or isinstance(v,float) and pd.isna(v) else safe_str(v)) for k,v in values.items() if k in fields}
+        current.append({**original,**clean,'_selected':bool(values.get('선택'))})
+    selected=[r for r in current if r['_selected']]
+    st.caption(f'전체 {len(current):,}개 · 선택 {len(selected):,}개')
+    a,b,c,d=st.columns(4)
+    if a.button('전체선택',key=prefix+'_all',use_container_width=True):
+        change_rows([{**r,'_selected':True} for r in current]);bulk_registration_rerun()
+    if b.button('선택 해제',key=prefix+'_none',use_container_width=True):
+        change_rows([{**r,'_selected':False} for r in current]);bulk_registration_rerun()
+    if c.button('선택 행 복제',key=prefix+'_clone',use_container_width=True,disabled=not selected):
+        if len(current)+len(selected)>500:st.warning('한 번에 검토할 수 있는 최대 행 수는 500개입니다.')
+        else:
+            clones=[{**r,'_bulk_id':uuid.uuid4().hex,'_selected':True} for r in selected]
+            change_rows([{**r,'_selected':False} for r in current]+clones);bulk_registration_rerun()
+    if d.button('선택 행 제외',key=prefix+'_remove',use_container_width=True,disabled=not selected):
+        change_rows([r for r in current if not r['_selected']]);bulk_registration_rerun()
+
+    _,catalog_rows=catalog()
+    _,dept_rows=departments()
+    with st.expander('선택한 행의 빈칸 일괄 채우기'):
+        a,b,c=st.columns(3)
+        dept_names=sorted({safe_str(r.get('부서명')) for r in dept_rows if active(r.get('사용여부')) and safe_str(r.get('부서명')) not in ('','전부서')})
+        dept_options=['적용하지 않음','전부서',*dept_names]
+        if st.session_state.get(prefix+'_default_dept') not in dept_options:st.session_state[prefix+'_default_dept']='적용하지 않음'
+        default_dept=a.selectbox('기본 사용부서',dept_options,key=prefix+'_default_dept')
+        majors=sorted({safe_str(r.get('대분류')) for r in catalog_rows+current if safe_str(r.get('대분류'))})
+        major_options=['적용하지 않음',*majors]
+        if st.session_state.get(prefix+'_default_major') not in major_options:st.session_state[prefix+'_default_major']='적용하지 않음'
+        default_major=b.selectbox('기본 대분류',major_options,key=prefix+'_default_major')
+        middles=sorted({safe_str(r.get('중분류')) for r in catalog_rows+current if safe_str(r.get('중분류'))
+                        and (default_major=='적용하지 않음' or r.get('대분류')==default_major)})
+        middle_options=['적용하지 않음',*middles]
+        if st.session_state.get(prefix+'_default_middle') not in middle_options:st.session_state[prefix+'_default_middle']='적용하지 않음'
+        default_middle=c.selectbox('기본 중분류',middle_options,key=prefix+'_default_middle')
+        st.caption('이미 입력한 값은 유지합니다. 중분류는 선택한 대분류와 일치하는 행에 적용됩니다.')
+        if st.button('선택 행의 빈칸에 적용',key=prefix+'_fill',disabled=not selected):
+            filled=[]
+            for row in current:
+                row=dict(row)
+                if row['_selected']:
+                    for field,value in [('부서명',default_dept),('대분류',default_major)]:
+                        if not safe_str(row.get(field)) and value!='적용하지 않음':row[field]=value
+                    if (not safe_str(row.get('중분류')) and default_middle!='적용하지 않음'
+                            and default_major!='적용하지 않음' and row.get('대분류')==default_major):
+                        row['중분류']=default_middle
+                filled.append(row)
+            change_rows(filled);bulk_registration_rerun()
+
+    st.markdown('#### ③ 선택한 품목 검토 및 등록')
+    signature=hashlib.sha256(json.dumps([{k:r.get(k,'') for k in ['_bulk_id',*fields]} for r in selected],
+                                       ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+    if st.button(f'선택한 {len(selected):,}개 품목 검토',key=prefix+'_review',disabled=not selected):
+        try:
+            must_master()
+            _,live=registration_rows('Hospital_Master')
+            dh,live_depts=sheet_data('Dept');require_columns(dh,DEPT_REQUIRED,'Dept')
+            reviews=review_bulk_items(selected,live,live_depts)
+            draft['review']={'input_signature':signature,'signature':build_bulk_review_signature(reviews),'rows':reviews}
+        except (ValueError,PermissionError) as exc:st.error(str(exc));draft['review']=None
+        except Exception:
+            LOGGER.exception('Bulk registration review failed')
+            st.error('기존 품목과 부서 정보를 조회하지 못했습니다. 다시 검토해 주세요.');draft['review']=None
+    review=draft.get('review')
+    if not review or review['input_signature']!=signature:
+        if review:st.info('선택 또는 입력 내용이 바뀌었습니다. 다시 검토해 주세요.')
+        return
+    reviews=review['rows']
+    invalid=sum(bool(r['errors']) for r in reviews)
+    a,b,c=st.columns(3)
+    centered_metric(a,'선택',f'{len(reviews):,}')
+    centered_metric(b,'등록 가능',f'{len(reviews)-invalid:,}')
+    centered_metric(c,'입력 보완',f'{invalid:,}')
+    positions={r['_bulk_id']:i+1 for i,r in enumerate(current)}
+    st.dataframe(pd.DataFrame([{'목록행':positions[r['row_id']],'관리품명':r['fields'].get('관리품명',''),
+        '관리단위':r['fields'].get('관리단위',''),'단위당 수량':r['fields'].get('관리단위당수량',''),
+        '재고기준단위':r['fields'].get('재고기준단위',''),
+        '결과':'보완 필요' if r['errors'] else '등록 가능 · 확인사항 있음' if r['warnings'] else '등록 가능',
+        '확인사항':' / '.join(r['errors']+r['warnings'])} for r in reviews]),hide_index=True,use_container_width=True,height=220)
+    candidates=[]
+    for r in reviews:
+        for candidate in r['candidates']:
+            item=candidate.get('snapshot',candidate)
+            source='이번 목록 '+str(positions.get(candidate.get('row_id'),''))+'행' if candidate.get('kind','').startswith('batch_') else '기존 품목'
+            candidates.append({'목록행':positions[r['row_id']],'비교대상':source,'품목ID':item.get('병원품목ID',''),
+                '기존 품명':item.get('관리품명',''),'규격':item.get('관리규격',''),'단위':item.get('관리단위',''),
+                '포장':item.get('관리단위당수량',''),'사용여부':item.get('사용여부','')})
+    if candidates:
+        with st.expander('동일·유사 품목 확인',expanded=True):
+            st.dataframe(pd.DataFrame(candidates),hide_index=True,use_container_width=True,height=200)
+    if invalid:
+        st.info('보완이 필요한 행을 수정하거나 선택에서 제외한 후 다시 검토하세요.')
+    confirmation=hashlib.sha256((signature+review['signature']).encode()).hexdigest()[:20]
+    agreed=st.checkbox('선택 품목의 이름·규격·포장수량과 중복 확인 결과를 확인했습니다.',key=prefix+'_confirm_'+confirmation)
+    st.caption('병원품목ID는 자동 발급되며 OCS·HIRA 코드는 공란으로 등록됩니다.')
+    if st.button(f'선택한 {len(selected):,}개 품목 등록',key=prefix+'_save',type='primary',disabled=bool(invalid) or not agreed):
+        try:
+            result=save_bulk_registration(selected,review['signature'],draft['batch_id'])
+        except (ValueError,PermissionError) as exc:
+            draft['review']=None;st.error(str(exc))
+        except Exception:
+            LOGGER.exception('Bulk registration response could not be confirmed')
+            draft['pending_save']={'reviews':reviews,'current_rows':current}
+            change_rows(current)
+            bulk_registration_rerun()
+        else:
+            finish_save(result,current)
+            bulk_registration_rerun()
+
+
 def render_registration_body():
     must_master()
+    registration_mode=st.radio('등록 방법',['개별 등록','여러 품목 등록'],horizontal=True,key='hm_registration_mode')
+    if registration_mode=='여러 품목 등록':
+        render_bulk_registration()
+        return
     st.caption('심평원 공식정보 확인 → 병원 기존품목 비교 → 신규등록')
     st.caption('실제 OCS 프로그램은 수정하지 않으며 Hospital_Master에 신규 행을 추가합니다.')
     a,b=st.columns([1,1.6])
@@ -2497,7 +3145,7 @@ def render_registration_body():
 
 
 
-@st.dialog('OCS 신규등록',width='large')
+@st.dialog('품목 등록',width='large')
 def new_item_popup():
     render_master_catalog(create_new=True)
 
@@ -2522,7 +3170,7 @@ def render_workspace(user):
         hira=change=new=False
         if master:
             with c:
-                x,w=st.columns(2,gap='small');history_clicked=x.button('신청·처리 관리',key='hm_history_open',type='primary',use_container_width=True);new=w.button('＋ OCS 신규등록',type='primary',use_container_width=True)
+                x,w=st.columns(2,gap='small');history_clicked=x.button('신청·처리 관리',key='hm_history_open',type='primary',use_container_width=True);new=w.button('＋ 품목 등록',type='primary',use_container_width=True)
         else:
             history_clicked=c.button('신청·처리 관리',key='hm_history_open',type='primary',use_container_width=True)
         a,b,c,d,e=st.columns([1.3,3,1.2,1.3,1],vertical_alignment='bottom',gap='small')
