@@ -2933,16 +2933,24 @@ def render_bulk_registration():
             st.dataframe(pd.DataFrame(draft['saved']),hide_index=True,use_container_width=True)
     st.markdown('#### ① 구글시트 데이터 붙여넣기')
     st.caption('관리품명부터 비고까지 9개 열의 실제 품목 행을 복사하세요. 상단 안내와 예시 행은 제외하세요. 최대 500행입니다.')
-    pasted=st.text_area('표 붙여넣기',height=130,max_chars=500000,key=prefix+'_paste',
-                       placeholder='관리품명 → 관리규격 → 관리단위 → 단위당 수량 → 대분류 → 중분류 → 업체 제품명 → 주요 사용부서 → 비고')
-    if draft['rows']:st.caption('다시 불러오면 현재 검토표를 새 내용으로 교체합니다.')
-    if st.button('품목 불러오기',key=prefix+'_parse',disabled=not pasted.strip()):
+    # Submit clipboard text and the click together. A normal text_area commits
+    # on blur, so disabling its button from the old server value loses the
+    # user's first paste-and-click. Keep the submit enabled and validate here.
+    with st.form(prefix+'_paste_form',clear_on_submit=False,border=False):
+        pasted=st.text_area('표 붙여넣기',height=130,max_chars=500000,key=prefix+'_paste',
+                           placeholder='관리품명 → 관리규격 → 관리단위 → 단위당 수량 → 대분류 → 중분류 → 업체 제품명 → 주요 사용부서 → 비고')
+        if draft['rows']:st.caption('다시 불러오면 현재 검토표를 새 내용으로 교체합니다.')
+        load_requested=st.form_submit_button('품목 불러오기',type='primary')
+    if load_requested:
         try:
             parsed=parse_bulk_item_text(pasted)
             if not parsed:raise ValueError('불러올 품목이 없습니다. 실제 품목 행을 복사해 주세요.')
             change_rows([{**row,'_selected':True} for row in parsed])
             draft['batch_id']=uuid.uuid4().hex;draft['saved']=[]
-            bulk_registration_rerun()
+            st.session_state[prefix]=draft
+            # Render the preview in this submit run; another fragment rerun
+            # would interrupt the immediate result and is unnecessary here.
+            st.success(f'{len(parsed):,}개 품목을 불러왔습니다. 아래 표에서 내용을 확인해 주세요.')
         except ValueError as exc:st.error(str(exc))
     if not draft['rows']:return
 
