@@ -1108,21 +1108,6 @@ def movement_rows(*, required=False, fresh=False):
         return [],[]
 
 
-def stock_totals(stock_rows, request_rows, movements=None):
-    receipts=receipt_totals(request_rows)
-    totals={}
-    for r in stock_rows:
-        k=(r['부서코드'],r['병원품목ID'])
-        if k in totals:raise ValueError('중복 부서재고: '+str(k))
-        totals[k]=manual_stock(r)
-    for k,qty in receipts.items():totals[k]=totals.get(k,0)+qty
-    seen=set()
-    for r in (movement_rows()[1] if movements is None else movements):
-        rid=r.get('이력ID');k=(r['부서코드'],r['병원품목ID'])
-        if not rid or rid in seen:raise ValueError('재고 이력ID 누락/중복')
-        seen.add(rid)
-        totals[k]=totals.get(k,0)+int(r['변동수량'])
-    return totals
 
 
 def full_catalog_picker(items, key_prefix, *, caption="품목을 선택하세요.", only_active=True, department_name=''):
@@ -1174,45 +1159,6 @@ def full_catalog_picker(items, key_prefix, *, caption="품목을 선택하세요
     st.caption('선택: '+item_label(selected))
     return selected
 
-def render_inventory(user, preselected=None, selected_department=None):
-    deps=department_options(user)
-    if not deps:st.warning('배정된 부서가 없습니다.');return
-    dept=selected_department if selected_department in deps else st.selectbox('업무부서',list(deps))
-    code=deps[dept]
-    _,items=catalog()
-    selected=preselected or full_catalog_picker(items,'inventory_catalog',department_name=dept)
-    if not selected:return
-    iid=selected['병원품목ID']
-    try:
-        unit,base,factor=pack_details(selected,strict=True)
-        _,mov=movement_rows(required=True)
-    except ValueError as exc:st.error(str(exc));return
-    _,stock=load_inventory();_,req=load_requests()
-    before=stock_totals(stock,req,mov).get((code,iid),0)
-    st.caption('업무부서: '+dept)
-    centered_metric(st,'현재 보유량',f'{before:,} {base}')
-    mode=st.radio('작업',['사용량 입력','실사·초기재고'],horizontal=True)
-    a,b=st.columns([1,3]);qty=int(a.number_input(f'수량 ({base})',min_value=1 if mode=='사용량 입력' else 0,max_value=100000000,step=1))
-    memo=b.text_input('비고 (선택)',placeholder='사용 목적 또는 실사 사유')
-    after=before-qty if mode=='사용량 입력' else qty
-    st.caption(f'저장 후 예상 보유량: {after:,} {base}')
-    if st.button('재고 저장',type='primary',disabled=after<0):
-        try:
-            require_real_session_write()
-            principal=workflow_principal(user)
-            if not principal or code not in department_options(principal).values():raise PermissionError('부서 권한이 변경됐습니다.')
-            _,ii=sheet_data('Hospital_Master');live=next((r for r in ii if r['병원품목ID']==iid),None)
-            if not live or pack_details(live,strict=True)!=(unit,base,factor):raise ValueError('품목 단위가 변경됐습니다.')
-            h,mm=movement_rows(required=True,fresh=True)
-            _,ss=sheet_data('Hospital_Stock');_,rr=sheet_data('Hospital_Request')
-            actual=stock_totals(ss,rr,mm).get((code,iid),0)
-            if actual!=before:raise ValueError('재고가 변경되었습니다. 다시 조회하세요.')
-            if any(r.get('재고단위','').upper()!=base for r in ss+mm if r.get('부서코드')==code and r.get('병원품목ID')==iid):raise ValueError('기존 재고단위를 확인하세요.')
-            final=actual-qty if mode=='사용량 입력' else qty
-            if final<0:raise ValueError('보유량보다 사용량이 많습니다.')
-            append_fields('Hospital_Movement',{'이력ID':uuid.uuid4().hex,'처리일시':now(),'부서코드':code,'병원품목ID':iid,'구분':'사용' if mode=='사용량 입력' else '실사','변동수량':final-actual,'재고단위':base,'처리전재고':actual,'처리후재고':final,'처리자사번':principal['사번'],'비고':delegated_memo(principal,memo,'재고처리')},h)
-            dialog_done(f'저장 완료: {final:,} {base}')
-        except (ValueError,PermissionError) as exc:st.error(str(exc))
 
 
 def render_request_new(user, preselected=None, selected_department=None):
@@ -1886,29 +1832,6 @@ def request_history_popup(user, current_dept=None):
             request_history_table(rows,height=360)
 
 
-def render_workspace_header(user):
-    """Compact summary in the same row as the title; no separate dashboard panel."""
-    _, items = catalog()
-    _, requests = load_requests()
-    _, stock = load_inventory()
-    allowed = set(department_options(user).values())
-    is_master = user.get('권한','').upper() == 'MASTER' and not st.session_state.get('preview_user')
-    req = [r for r in requests if is_master or r.get('부서코드') in allowed]
-    holdings = [r for r in stock if is_master or r.get('부서코드') in allowed]
-    heading, a, b, c, d = st.columns([4.3,1.2,1.2,1.2,1.25], vertical_alignment='center',gap='small')
-    with heading:
-        st.markdown('### HISMEDI 물품관리')
-        st.caption('병원 통합품목 · 신청/처리 · 재고')
-    centered_metric(a, '전체 품목',f'{len(items):,}')
-    centered_metric(b, '신청 대기',f"{sum(r.get('처리상태')=='신청' for r in req):,}")
-    centered_metric(c, '수령 대기',f"{sum(r.get('처리상태') in ('승인','출고') for r in req):,}")
-    balances=stock_totals(holdings,req,[r for r in movement_rows()[1] if is_master or r.get("부서코드") in allowed])
-    centered_metric(d, '재고 품목',f'{sum(v!=0 for v in balances.values()):,}')
-    if is_master:
-        _,changes=load('HIRA_Change')
-        pending=sum(r.get('상태')=='대기' for r in changes)
-        if pending:
-            st.info(f'심평원 변경 승인대기 {pending}건 · 왼쪽 메뉴 → 상한가 변경관리에서 처리')
 
 
 def unified_item_table(items, user, department_name):
@@ -2037,11 +1960,6 @@ def render_request_popup_body(user,item,dept,*,context='main'):
         except (ValueError,PermissionError) as exc:st.error(str(exc))
 
 
-@st.dialog('재고조사',width='large')
-def stock_popup(user,item,dept):
-    st.caption('품명: '+item.get('관리품명','')+' · 규격: '+item.get('관리규격','')+' · '+show_pack(item))
-    render_item_readonly_details(user,item)
-    render_inventory(user,preselected=item,selected_department=dept)
 
 
 @st.dialog('품목 상세 및 수정',width='large')
@@ -3158,106 +3076,6 @@ def new_item_popup():
     render_master_catalog(create_new=True)
 
 
-def render_workspace(user):
-    render_workspace_header(user)
-    history_clicked=False
-    notice=st.session_state.pop('hm_notice',None)
-    if notice:st.toast(notice,icon='✅')
-    master=can_view_purchase_price(user)
-    deps=department_options(user)
-    if not deps:st.warning('담당부서가 없습니다.');return
-    identity=(user['사번'],master,st.session_state.get('hm_acting_dept') if user['사번']!=st.session_state.get('employee_id') else None)
-    if st.session_state.get('hm_workspace_identity')!=identity:
-        for k in ('hm_action','hm_scope','hm_dept','hm_query','hm_major','hm_middle','hm_active','hm_change_view'):st.session_state.pop(k,None)
-        st.session_state['hm_workspace_identity']=identity
-    actions=['품목상세','신청','승인','수령확인','재고조사'] if master else ['신청','수령확인','재고조사']
-    with st.container(key='hm_toolbar'):
-        a,b,c=st.columns([4.2,2.8,4.4] if master else [4,3,2],vertical_alignment='bottom',gap='small')
-        action=a.radio('업무 선택',actions,horizontal=True,label_visibility='collapsed',key='hm_action')
-        scope=b.radio('품목 범위',['전체 품목','담당부서 사용품목'],horizontal=True,label_visibility='collapsed',key='hm_scope')
-        hira=change=new=False
-        if master:
-            with c:
-                x,w=st.columns(2,gap='small');history_clicked=x.button('신청·처리 관리',key='hm_history_open',type='primary',use_container_width=True);new=w.button('＋ 품목 등록',type='primary',use_container_width=True)
-        else:
-            history_clicked=c.button('신청·처리 관리',key='hm_history_open',type='primary',use_container_width=True)
-        a,b,c,d,e=st.columns([1.3,3,1.2,1.3,1],vertical_alignment='bottom',gap='small')
-        names=(['전체'] if master else [])+list(deps)
-        default='전체' if master else (st.session_state.get('hm_acting_dept') if user['사번']!=st.session_state.get('employee_id') else user.get('소속부서',''))
-        if st.session_state.get('hm_dept') not in names:st.session_state['hm_dept']=default if default in names else names[0]
-        dept=a.selectbox('업무부서',names,key='hm_dept')
-        q=b.text_input('품목검색',placeholder='품명 · 규격 · 코드 · 구입처',key='hm_query')
-        _,items=catalog()
-        majors=['전체']+sorted({r.get('대분류','') for r in items if r.get('대분류')})
-        major=c.selectbox('대분류',majors,key='hm_major')
-        mids=['전체']+sorted({r.get('중분류','') for r in items if r.get('중분류') and (major=='전체' or r.get('대분류')==major)})
-        if st.session_state.get('hm_middle') not in mids:st.session_state['hm_middle']='전체'
-        middle=d.selectbox('중분류',mids,key='hm_middle')
-        only=e.checkbox('사용품목만',value=not master,key='hm_active')
-    if history_clicked:st.session_state['hm_change_view']=False
-    if change:st.session_state['hm_change_view']=not st.session_state.get('hm_change_view',False)
-    if hira or new:st.session_state['hm_change_view']=False
-    if master and st.session_state.get('hm_change_view'):
-        if st.button('통합 품목표로 돌아가기'):st.session_state['hm_change_view']=False;st.rerun()
-        render_hira_changes();return
-    pool=search_items(items,q,only_active=only if action not in ('승인','수령확인') else False,limit=1000000)
-    if major!='전체':pool=[r for r in pool if r.get('대분류')==major]
-    if middle!='전체':pool=[r for r in pool if r.get('중분류')==middle]
-    if scope=='담당부서 사용품목' and action not in ('승인','수령확인'):
-        _,dd=departments();target_names=set(deps) if dept=='전체' else {dept};groups={r['그룹명'] for r in dd if r['부서명'] in target_names and r.get('그룹명')}
-        pool=[r for r in pool if item_used_in(r,target_names,groups)]
-    if action in ('승인','수령확인'):
-        render_requests(user,department_code=deps.get(dept),task=action,allowed_item_ids={r['병원품목ID'] for r in pool})
-    else:
-        st.caption(f'전체 {len(items):,}품목 · 검색 결과 {len(pool):,}품목 · 왼쪽 행 선택 시 업무 팝업')
-        display_columns=list(catalog_display_columns(user))
-        data=[]
-        inventory_balances={}
-        if action=='재고조사':
-            allowed_codes=set(deps.values()) if dept=='전체' else {deps[dept]}
-            inventory_balances=stock_totals([r for r in load_inventory()[1] if r['부서코드'] in allowed_codes],[r for r in load_requests()[1] if r['부서코드'] in allowed_codes],[r for r in movement_rows()[1] if r['부서코드'] in allowed_codes])
-        pending=defaultdict(int)
-        if action=='신청':
-            for req in visible_request_history(user,department_code=deps.get(dept)):
-                if req.get('처리상태')=='신청':pending[req.get('병원품목ID')]+=1
-        for r in pool:
-            rec=catalog_display_record(r,user)
-            if action=='신청':rec['신청대기']=str(pending[r['병원품목ID']])+'건' if pending[r['병원품목ID']] else ''
-            if action=='재고조사':rec['현재 보유량']=sum(v for (dc,iid),v in inventory_balances.items() if iid==r['병원품목ID'])
-            data.append(rec)
-        if action=='신청':display_columns.insert(1,'신청대기')
-        if action=='재고조사':display_columns.insert(1,'현재 보유량')
-        fp=hashlib.sha256(str((identity,action,dept,scope,q,major,middle,only,'table-v2',st.session_state.get('hm_grid_epoch',0),[r['병원품목ID'] for r in pool])).encode()).hexdigest()[:16]
-        reopen_slot=st.container()
-        table_config=catalog_display_config(user)
-        if action=='신청':table_config['신청대기']=st.column_config.TextColumn('신청대기',width=70)
-        if action=='재고조사':table_config['현재 보유량']=st.column_config.NumberColumn('현재 보유량',width=90,format='%d')
-        ev=st.dataframe(pd.DataFrame(data,columns=display_columns),hide_index=True,use_container_width=True,height=620,row_height=32,on_select='rerun',selection_mode='single-row',key='hm_main_grid_'+fp,column_config=table_config)
-        sel=ev.selection.rows
-        opened=False
-        if not (hira or new or change or history_clicked) and sel and sel[0]<len(pool):
-            item=pool[sel[0]]; token=(fp,item['병원품목ID'])
-            if st.session_state.get('hm_last_selection')!=token:
-                st.session_state['hm_last_selection']=token
-                opened=True
-                if action=='품목상세':detail_popup(item)
-                elif dept=='전체':st.warning('신청 또는 재고조사할 업무부서를 먼저 선택하세요.')
-                elif action=='신청':request_popup(user,item,dept)
-                elif action=='재고조사':stock_popup(user,item,dept)
-        if not sel:st.session_state.pop('hm_last_selection',None)
-        reopen= reopen_slot.button('선택 품목 다시 열기',key='hm_reopen',disabled=not bool(sel))
-        if sel and sel[0]<len(pool) and not (hira or new or change or history_clicked) and reopen and not opened:
-            item=pool[sel[0]]
-            if action=='품목상세':detail_popup(item)
-            elif dept=='전체':st.warning('업무부서를 선택하세요.')
-            elif action=='신청':request_popup(user,item,dept)
-            else:stock_popup(user,item,dept)
-    if history_clicked:request_history_popup(user,dept)
-    elif master and hira:st.session_state.pop('hm_hira_results',None);hira_popup()
-    elif master and new:
-        for k in ('reg_selected','reg_hits','reg_total','reg_query','reg_manual','reg_direct'):st.session_state.pop(k,None)
-        st.session_state['reg_revision']=st.session_state.get('reg_revision',0)+1
-        new_item_popup()
 
 
 @st.dialog('직원·부서 관리',width='large')
@@ -3370,42 +3188,1804 @@ def render_staff_admin():
         set_fields('Hospital_Staff_Request',live,{'상태':decision,'처리자사번':st.session_state.employee_id,'처리일시':now()},hh);st.rerun()
 
 
+
+
+
+# Usage, inventory, and reporting — 2026-12-17.
+
+INVENTORY_LEDGER_VERSION = '1'
+INVENTORY_EXTRA_HEADERS = (
+    '재고처리버전', '적용일', '적용일시', '원사용ID', '개정번호', '사용수량',
+    '정정전수량', '정정사유', '실사목표', '실사사유', '기준수령서명', '실처리자사번', '대상자사번',
+    '작업ID', '작업행ID', '작업행수', '작업해시',
+)
+INVENTORY_COUNT_REASONS = ('사용누락', '폐기', '기타/원인미확인', '일치', '초기확인')
+INVENTORY_MAX_BATCH = 500
+
+
+def _inventory_digest(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                    separators=(',', ':'), default=str).encode()).hexdigest()
+
+
+def _inventory_integer(value, label='수량', *, signed=False, maximum=None):
+    raw = safe_str(value).replace(',', '')
+    if not re.fullmatch(r'-?\d+' if signed else r'\d+', raw):
+        raise ValueError(f'{label}: 정수 수량을 확인해 주세요.')
+    number = int(raw)
+    if (not signed and number < 0) or maximum is not None and abs(number) > maximum:
+        raise ValueError(f'{label}: 수량 범위를 확인해 주세요.')
+    return number
+
+
+def _inventory_time(value, *, end=False):
+    raw = safe_str(value)
+    if not raw:
+        return None
+    try:
+        stamp = datetime.fromisoformat(raw.replace('Z', '+00:00'))
+        if len(raw) == 10 and end:
+            stamp = stamp.replace(hour=23, minute=59, second=59, microsecond=999999)
+        return stamp.replace(tzinfo=KST) if stamp.tzinfo is None else stamp.astimezone(KST)
+    except (TypeError, ValueError):
+        raise ValueError(f'재고 기록 날짜 형식을 확인해 주세요: {raw[:40]}')
+
+
+def _inventory_day(value, *, required=True):
+    raw = safe_str(value)
+    if not raw and not required:
+        return ''
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', raw):
+        raise ValueError('사용일·실사일은 YYYY-MM-DD 형식으로 입력해 주세요.')
+    stamp = _inventory_time(raw)
+    return stamp.date().isoformat()
+
+
+def _inventory_key(row):
+    key = (safe_str(row.get('부서코드')), safe_str(row.get('병원품목ID')))
+    if not all(key):
+        raise ValueError('재고 기록의 부서코드 또는 병원품목ID가 없습니다.')
+    return key
+
+
+def _inventory_unique(rows, field, label):
+    found = {}
+    for row in rows:
+        value = safe_str(row.get(field))
+        if not value or value in found:
+            raise ValueError(f'{label}: {field}가 없거나 중복되었습니다.')
+        found[value] = row
+    return found
+
+
+def _inventory_effective_at(day, stamp):
+    """Today's event uses its actual time; a backdated entry is an end-of-day entry."""
+    day = _inventory_day(day)
+    recorded = _inventory_time(stamp)
+    if day == recorded.date().isoformat():
+        return recorded.isoformat(timespec='microseconds')
+    return _inventory_time(day, end=True).isoformat(timespec='microseconds')
+
+
+def _inventory_event_time(row):
+    recorded = _inventory_time(row.get('처리일시'))
+    if recorded is None:
+        raise ValueError('재고 이력의 처리일시가 없습니다.')
+    effective = _inventory_time(row.get('적용일시'))
+    day = safe_str(row.get('적용일'))
+    if effective is not None:
+        if day and _inventory_day(day) != effective.date().isoformat():
+            raise ValueError('재고 이력의 적용일과 적용일시가 다릅니다.')
+        return effective
+    if day:
+        return _inventory_time(_inventory_effective_at(day, row['처리일시']))
+    return recorded
+
+
+def _inventory_compile(stock, requests, movements, items=(), *, validate_batches=False):
+    """Compile old and new rows into an immutable, replayable ledger."""
+    engine = {'baselines': {}, 'events': defaultdict(list), 'usage': {}, 'keys': set(),
+              'items': {}, 'sources': defaultdict(lambda: {'stock': [], 'requests': [], 'movements': []})}
+    if items:
+        engine['items'] = _inventory_unique(items, '병원품목ID', 'Hospital_Master')
+    stock_ids = set()
+    for row in stock:
+        key = _inventory_key(row)
+        if key in engine['baselines']:
+            raise ValueError('중복 부서재고: ' + str(key))
+        sid = safe_str(row.get('재고ID'))
+        if sid and sid in stock_ids:
+            raise ValueError('재고ID가 중복되었습니다.')
+        if sid:
+            stock_ids.add(sid)
+        quantity = manual_stock(row)
+        dated = _inventory_time(row.get('실사일'))
+        engine['baselines'][key] = {'quantity': quantity, 'dated': dated,
+                                    'explicit': bool(safe_str(row.get('현재고'))), 'row': row}
+        engine['sources'][key]['stock'].append(dict(row))
+        engine['keys'].add(key)
+    request_ids = _inventory_unique(requests, '신청ID', 'Hospital_Request') if requests else {}
+    for rid, row in request_ids.items():
+        key = _inventory_key(row)
+        engine['sources'][key]['requests'].append(dict(row))
+        engine['keys'].add(key)
+        if row.get('처리상태') != '수령완료':
+            continue
+        quantity = posint(row.get('출고수량') or row.get('신청수량')) * posint(row.get('환산수량') or '1')
+        # Missing receipt dates are never replaced with an approval/request date.
+        stamp = _inventory_time(row.get('수령일'))
+        engine['events'][key].append({'kind': 'receipt', 'id': rid, 'at': stamp,
+                                      'quantity': quantity, 'row': row, 'order': (0, int(row.get('_row', 0)))})
+    by_id = _inventory_unique(movements, '이력ID', 'Hospital_Movement') if movements else {}
+    corrections = defaultdict(list)
+    batches = defaultdict(list)
+    for index, (rid, row) in enumerate(by_id.items()):
+        key = _inventory_key(row)
+        engine['keys'].add(key)
+        engine['sources'][key]['movements'].append(dict(row))
+        if safe_str(row.get('작업ID')):
+            batches[safe_str(row['작업ID'])].append(row)
+        delta = _inventory_integer(row.get('변동수량'), '재고 변동수량', signed=True)
+        stamp = _inventory_event_time(row)
+        kind = safe_str(row.get('구분'))
+        if safe_str(row.get('재고처리버전')) not in ('', INVENTORY_LEDGER_VERSION):
+            raise ValueError('지원하지 않는 재고 이력 버전입니다. MASTER가 확인해 주세요.')
+        event = {'id': rid, 'at': stamp, 'row': row, 'key': key,
+                 'order': (1, int(row.get('_row', index + 2))), 'delta': delta}
+        if kind == '사용정정':
+            root = safe_str(row.get('원사용ID'))
+            if not root or delta != 0:
+                raise ValueError('사용 정정 이력의 원사용ID 또는 변동수량을 확인해 주세요.')
+            corrections[root].append(row)
+            continue
+        if kind == '사용':
+            if delta > 0:
+                raise ValueError('사용 이력의 변동수량은 0 이하이어야 합니다.')
+            quantity = -delta
+            if safe_str(row.get('사용수량')) and _inventory_integer(row['사용수량'], '사용수량') != quantity:
+                raise ValueError('원사용 이력의 사용수량과 변동수량이 다릅니다.')
+            event.update(kind='usage', quantity=quantity)
+            record = {'usage_id': rid, 'department_code': key[0], 'item_id': key[1],
+                      'effective_date': stamp.date().isoformat(), 'effective_at': stamp.isoformat(),
+                      'quantity': quantity, 'original_quantity': quantity,
+                      'unit': safe_str(row.get('재고단위')).upper(), 'actor_id': safe_str(row.get('처리자사번')),
+                      'operator_id': safe_str(row.get('실처리자사번')) or safe_str(row.get('처리자사번')),
+                      'memo': safe_str(row.get('비고')), 'revision': 0, 'corrected_at': '',
+                      'correction_reason': '', 'source': 'direct', 'row': dict(row), 'revisions': [],
+                      '_at': stamp, '_event': event}
+            engine['usage'][rid] = record
+        elif kind in ('실사', '초기재고') or safe_str(row.get('실사목표')):
+            raw_target = row.get('실사목표') if safe_str(row.get('실사목표')) else row.get('처리후재고')
+            if safe_str(raw_target):
+                event.update(kind='count', target=_inventory_integer(raw_target, '실사 잔량'),
+                             reason=safe_str(row.get('실사사유')) or '기타/원인미확인')
+            else:
+                # Preserve incomplete legacy adjustments, but do not invent a physical anchor.
+                event.update(kind='adjustment', warning='과거 실사의 처리후재고가 없어 실사 기준점으로 사용할 수 없습니다.')
+        else:
+            event.update(kind='adjustment')
+        engine['events'][key].append(event)
+    for batch_id, rows in batches.items():
+        sizes = {_inventory_integer(r.get('작업행수'), '작업행수') for r in rows}
+        hashes = {safe_str(r.get('작업해시')) for r in rows}
+        ordinals = [safe_str(r.get('작업행ID')) for r in rows]
+        expected_size = next(iter(sizes), 0)
+        if (len(sizes) != 1 or expected_size < len(rows) or validate_batches and expected_size != len(rows)
+                or len(set(ordinals)) != len(rows) or not all(ordinals) or len(hashes) != 1 or not all(hashes)):
+            raise ValueError('일부 재고 저장 결과가 누락되었거나 중복되었습니다. 추가 저장 전에 MASTER가 확인해 주세요.')
+    for root, rows in corrections.items():
+        if root not in engine['usage']:
+            raise ValueError('사용 정정의 원사용 기록을 찾을 수 없습니다.')
+        record = engine['usage'][root]
+        revisions = {}
+        for row in rows:
+            revision = _inventory_integer(row.get('개정번호'), '사용 정정 개정번호')
+            if revision < 1 or revision in revisions:
+                raise ValueError('사용 정정 개정번호가 중복되었거나 잘못되었습니다.')
+            if _inventory_key(row) != (record['department_code'], record['item_id']):
+                raise ValueError('사용 정정의 부서 또는 품목이 원사용과 다릅니다.')
+            if safe_str(row.get('재고단위')).upper() != record['unit']:
+                raise ValueError('사용 정정의 기준단위가 원사용과 다릅니다.')
+            if _inventory_event_time(row) != record['_at']:
+                raise ValueError('사용 정정의 사용일은 원사용일과 같아야 합니다.')
+            revisions[revision] = row
+        if sorted(revisions) != list(range(1, len(revisions) + 1)):
+            raise ValueError('사용 정정 개정 이력이 연속되지 않습니다.')
+        quantity = record['original_quantity']
+        for revision in sorted(revisions):
+            row = revisions[revision]
+            if _inventory_integer(row.get('정정전수량'), '정정 전 수량') != quantity:
+                raise ValueError('사용 정정의 이전 수량이 일치하지 않습니다.')
+            quantity = _inventory_integer(row.get('사용수량'), '정정 사용수량', maximum=100000000)
+            record.update(quantity=quantity, revision=revision, corrected_at=safe_str(row.get('처리일시')),
+                          correction_reason=safe_str(row.get('정정사유')))
+            record['revisions'].append(dict(row))
+        record['_event']['quantity'] = quantity
+        record['_event']['delta'] = -quantity
+    for key, events in engine['events'].items():
+        events.sort(key=lambda event: (event['at'] or datetime.min.replace(tzinfo=KST), event['order']))
+    return engine
+
+
+def _inventory_replay(engine, key, *, cutoff=None, inclusive=True):
+    baseline = engine['baselines'].get(key)
+    balance = baseline['quantity'] if baseline else 0
+    historical = cutoff is not None
+    known = bool(baseline and baseline['explicit'] and
+                 (not historical or baseline['dated'] is not None and
+                  (baseline['dated'] <= cutoff if inclusive else baseline['dated'] < cutoff)))
+    warnings = []
+    if historical and baseline and baseline['explicit'] and baseline['dated'] is None:
+        warnings.append('기초재고 기준일이 없어 과거 재고를 확정할 수 없습니다.')
+    last_count_at = baseline['dated'].isoformat() if baseline and baseline['dated'] and known else ''
+    last_count_qty = baseline['quantity'] if last_count_at else None
+    last_count_id = ''
+    all_events = engine['events'].get(key, [])
+    undated = [event for event in all_events if event['kind'] == 'receipt' and event['at'] is None]
+    undated_signature = _inventory_digest(sorted((event['id'], event['quantity']) for event in undated))
+    ambiguous = bool(undated and any(event['kind'] == 'count' for event in all_events))
+    if ambiguous:
+        warnings.append('수령일이 없는 기록과 실사가 함께 있어 순서를 확인할 수 없습니다. 기존 합계는 유지하며 오늘 실물 수량 확인이 필요합니다.')
+    applied = []
+    for event in all_events:
+        stamp = event['at']
+        if stamp is not None and cutoff is not None and (stamp > cutoff if inclusive else stamp >= cutoff):
+            continue
+        before, before_known = balance, known
+        received = direct = estimated = adjustment = 0
+        if event['kind'] == 'receipt':
+            received = event['quantity']
+            balance += received
+            # A confirmed receipt establishes an application stock record. This is
+            # separate from whether somebody has physically counted the stock.
+            if not historical or baseline is None and stamp is not None and not undated:
+                known = True
+            if stamp is None:
+                if historical:
+                    known = False
+                warnings.append('수령일이 없는 과거 수령량은 기간별로 배분할 수 없습니다.')
+        elif event['kind'] == 'usage':
+            direct = event['quantity']
+            balance -= direct
+            if not historical:
+                known = True
+        elif event['kind'] == 'count':
+            resolved = bool(safe_str(event['row'].get('재고처리버전')) == INVENTORY_LEDGER_VERSION and
+                            safe_str(event['row'].get('기준수령서명')) == undated_signature)
+            if ambiguous and not resolved:
+                # There is no defensible order for an undated receipt and a
+                # legacy count. Preserve the legacy current sum, never silently
+                # move the receipt before the anchor and reduce existing stock.
+                adjustment = event['delta']
+                balance += adjustment
+                if historical:
+                    known = False
+                last_count_at, last_count_qty, last_count_id = stamp.isoformat(), event['target'], event['id']
+                applied.append({**event, 'before': before, 'after': balance, 'before_known': before_known,
+                                'after_known': known, 'received': 0, 'direct_used': 0, 'estimated_used': 0,
+                                'used': 0, 'adjustment': adjustment, 'applied_delta': adjustment})
+                continue
+            if resolved:
+                ambiguous = False
+            balance = event['target']
+            difference = balance - before
+            if event['reason'] == '사용누락' and before_known and difference < 0:
+                estimated = -difference
+            else:
+                adjustment = difference
+            known = True
+            last_count_at = stamp.isoformat()
+            last_count_qty = balance
+            last_count_id = event['id']
+        else:
+            adjustment = event['delta']
+            balance += adjustment
+            if event.get('warning'):
+                warnings.append(event['warning'])
+        applied.append({**event, 'before': before, 'after': balance, 'before_known': before_known,
+                        'after_known': known, 'received': received, 'direct_used': direct,
+                        'estimated_used': estimated, 'used': direct + estimated,
+                        'adjustment': adjustment, 'applied_delta': balance - before})
+    if ambiguous and historical:
+        known = False
+    if not ambiguous:
+        warnings = [warning for warning in warnings if not warning.startswith('수령일이 없는 기록과 실사가 함께 있어')]
+    return {'computed_quantity': balance, 'quantity': balance if known else None,
+            'known': known, 'last_count_at': last_count_at, 'last_count_qty': last_count_qty,
+            'last_count_id': last_count_id, 'ambiguous': ambiguous, 'undated_receipt_signature': undated_signature,
+            'warnings': list(dict.fromkeys(warnings)), 'events': applied}
+
+
+def _inventory_permissions(user, *, fresh=False):
+    deps = request_cancel_departments(user, fresh=fresh)
+    if can_view_purchase_price(user):
+        # MASTER may inspect historical entries of a subsequently inactive department.
+        h, rows = (sheet_data if fresh else load)('Dept')
+        require_columns(h, DEPT_REQUIRED, 'Dept')
+        for row in rows:
+            if safe_str(row.get('부서명')) and safe_str(row.get('부서코드')):
+                deps.setdefault(row['부서명'], row['부서코드'])
+    return deps
+
+
+def inventory_data(user, *, fresh=False):
+    reader = sheet_data if fresh else load
+    sh, stock = reader('Hospital_Stock'); require_columns(sh, STOCK_REQUIRED, 'Hospital_Stock')
+    rh, requests = reader('Hospital_Request'); require_columns(rh, REQUEST_REQUIRED, 'Hospital_Request')
+    mh, movements = movement_rows(required=True, fresh=fresh)
+    ih, items = reader('Hospital_Master'); require_columns(ih, MASTER_REQUIRED, 'Hospital_Master')
+    dh, departments_rows = reader('Dept'); require_columns(dh, DEPT_REQUIRED, 'Dept')
+    _inventory_unique(departments_rows, '부서코드', 'Dept')
+    department_names = [safe_str(row.get('부서명')) for row in departments_rows]
+    if not all(department_names) or len(set(department_names)) != len(department_names):
+        raise ValueError('Dept: 부서명이 없거나 중복되었습니다.')
+    allowed = _inventory_permissions(user, fresh=fresh)
+    # Validate IDs globally before restricting records to this user's departments.
+    _inventory_compile(stock, requests, movements, items, validate_batches=True)
+    codes = set(allowed.values())
+    data = {'stock': [r for r in stock if r.get('부서코드') in codes],
+            'requests': [r for r in requests if r.get('부서코드') in codes],
+            'movements': [r for r in movements if r.get('부서코드') in codes],
+            'items': items, 'departments': departments_rows, 'allowed_departments': allowed,
+            'headers': {'stock': sh, 'requests': rh, 'movements': mh, 'items': ih},
+            'user': dict(user), 'is_master': can_view_purchase_price(user),
+            '_all_movements': movements}
+    data['_engine'] = _inventory_compile(data['stock'], data['requests'], data['movements'], items)
+    data['states'] = {key: inventory_snapshot(data, key[0], key[1]) for key in sorted(data['_engine']['keys'])}
+    data['usage_records'] = inventory_usage_records(data)
+    return data
+
+
+def inventory_snapshot(data, department_code, item_id, as_of=None):
+    key = (safe_str(department_code), safe_str(item_id))
+    if key[0] not in set(data['allowed_departments'].values()):
+        raise PermissionError('조회 가능한 부서가 아닙니다.')
+    engine = data['_engine']
+    cutoff = _inventory_time(as_of, end=True) if as_of is not None else None
+    state = _inventory_replay(engine, key, cutoff=cutoff)
+    item = engine['items'].get(key[1], {})
+    pack = None
+    try:
+        order_unit, base, factor = pack_details(item, strict=True)
+        pack = [order_unit, base, factor]
+    except ValueError as exc:
+        base, factor = safe_str(item.get('재고기준단위')) or safe_str(item.get('관리단위')), None
+        state['warnings'].append(str(exc))
+    signature = _inventory_digest({'records': engine['sources'].get(key, {}),
+                                   'pack': {field: item.get(field, '') for field in
+                                            ('병원품목ID', '관리단위', '관리단위당수량', '재고기준단위', '사용여부')}})
+    this_month = _inventory_time(now()).date().isoformat()[:7]
+    state.update(department_code=key[0], item_id=key[1], dept=key[0], item=key[1],
+                 unit=base, base=base, factor=factor, pack=pack, signature=signature,
+                 current=state['quantity'], status='미확인' if not state['known'] else '재고 없음' if state['computed_quantity'] == 0 else '보유',
+                 received_month=sum(e['received'] for e in state['events'] if e['at'] is not None and e['at'].date().isoformat().startswith(this_month)),
+                 usage_month=sum(e['used'] for e in state['events'] if e['at'] is not None and e['at'].date().isoformat().startswith(this_month)))
+    state.pop('events', None)
+    return state
+
+
+def inventory_usage_records(data, department_code=None, item_id=None, start=None, end=None):
+    if start is not None:
+        start = _inventory_day(start)
+    if end is not None:
+        end = _inventory_day(end)
+    engine = data['_engine']
+    output = []
+    user = data.get('user', {})
+    month = _inventory_time(now()).date().isoformat()[:7]
+    for original in engine['usage'].values():
+        record = {k: v for k, v in original.items() if not k.startswith('_')}
+        key = (record['department_code'], record['item_id'])
+        if department_code is not None and key[0] != department_code or item_id is not None and key[1] != item_id:
+            continue
+        day = record['effective_date']
+        if start is not None and day < start or end is not None and day > end:
+            continue
+        later_counts = [e for e in engine['events'].get(key, []) if e['kind'] == 'count' and
+                        (e['at'], e['order']) > (original['_at'], original['_event']['order'])]
+        closed = bool(later_counts) or day[:7] != month
+        own = record['actor_id'] == safe_str(user.get('사번'))
+        can_correct = bool(not st.session_state.get('preview_user') and not st.session_state.get('forced_change') and
+                           (data.get('is_master') or own and not closed and safe_str(user.get('권한')).upper() == 'USER'))
+        hint = '' if can_correct else '본인의 이번 달 사용 중 이후 실사로 확정되지 않은 기록만 정정할 수 있습니다. MASTER에게 요청하세요.'
+        record.update(closed=closed, protected_by_later_count=bool(later_counts), can_correct=can_correct,
+                      correction_hint=hint, latest_count_at=later_counts[-1]['at'].isoformat() if later_counts else '',
+                      signature=_inventory_digest([record['row'], record['revisions']]))
+        record['kind'] = 'direct'
+        output.append(record)
+    for key in sorted(engine['keys']):
+        if department_code is not None and key[0] != department_code or item_id is not None and key[1] != item_id:
+            continue
+        for event in _inventory_replay(engine, key)['events']:
+            if not event['estimated_used']:
+                continue
+            day = event['at'].date().isoformat()
+            if start is not None and day < start or end is not None and day > end:
+                continue
+            row = event['row']
+            output.append({'usage_id': 'count:' + event['id'], 'department_code': key[0], 'item_id': key[1],
+                           'effective_date': day, 'effective_at': event['at'].isoformat(),
+                           'quantity': event['estimated_used'], 'original_quantity': max(0, -event['delta']),
+                           'unit': safe_str(row.get('재고단위')), 'actor_id': safe_str(row.get('처리자사번')),
+                           'operator_id': safe_str(row.get('실처리자사번')) or safe_str(row.get('처리자사번')),
+                           'memo': safe_str(row.get('비고')), 'revision': 0, 'corrected_at': '', 'correction_reason': '',
+                           'source': 'estimated', 'kind': 'estimated', 'row': dict(row), 'revisions': [],
+                           'closed': True, 'protected_by_later_count': True, 'can_correct': False,
+                           'correction_hint': '실사 차이에서 계산한 미기록 사용량입니다. 직접 입력한 사용량과 중복 차감하지 않습니다.',
+                           'latest_count_at': event['at'].isoformat(), 'signature': _inventory_digest(row)})
+    output.sort(key=lambda row: (row['effective_at'], row['usage_id']), reverse=True)
+    return output
+
+
+def inventory_period(data, start, end, department_codes=None, item_ids=None):
+    start, end = _inventory_day(start), _inventory_day(end)
+    if start > end:
+        raise ValueError('조회 시작일은 종료일보다 늦을 수 없습니다.')
+    left, right = _inventory_time(start), _inventory_time(end, end=True)
+    engine = data['_engine']
+    allowed = set(data['allowed_departments'].values())
+    if department_codes is not None:
+        requested = {department_codes} if isinstance(department_codes, str) else set(department_codes)
+        if not requested <= allowed:
+            raise PermissionError('조회 가능한 부서가 아닙니다.')
+        allowed = requested
+    chosen = None if item_ids is None else {item_ids} if isinstance(item_ids, str) else set(item_ids)
+    output = []
+    for key in sorted(engine['keys']):
+        if key[0] not in allowed or chosen is not None and key[1] not in chosen:
+            continue
+        opening = _inventory_replay(engine, key, cutoff=left, inclusive=False)
+        closing = _inventory_replay(engine, key, cutoff=right)
+        current = inventory_snapshot(data, *key)
+        events = [e for e in closing['events'] if e['at'] is not None and left <= e['at'] <= right]
+        total = {field: sum(event[field] for event in events) for field in
+                 ('received', 'used', 'direct_used', 'estimated_used', 'adjustment')}
+        output.append({'dept': key[0], 'item': key[1], 'department_code': key[0], 'item_id': key[1],
+                       'unit': current['unit'], 'opening': opening['quantity'], 'opening_known': opening['known'],
+                       'opening_computed': opening['computed_quantity'], 'closing': closing['quantity'],
+                       'closing_known': closing['known'], 'closing_computed': closing['computed_quantity'],
+                       'current': current['quantity'], 'current_known': current['known'], 'known': current['known'],
+                       'last_count_at': current['last_count_at'], **total,
+                       'opening_warning': ' / '.join(opening['warnings']), 'closing_warning': ' / '.join(closing['warnings']),
+                       'warnings': list(dict.fromkeys(opening['warnings'] + closing['warnings'] + current['warnings']))})
+    return output
+
+
+def stock_totals(stock_rows, request_rows, movements=None):
+    """Compatibility mapping; new screens separately display unknown quantities as unknown."""
+    rows = movement_rows()[1] if movements is None else movements
+    engine = _inventory_compile(stock_rows, request_rows, rows)
+    return {key: _inventory_replay(engine, key)['computed_quantity'] for key in engine['keys']}
+
+
+def _inventory_principal(user):
+    require_real_session_write()
+    if st.session_state.get('forced_change'):
+        raise PermissionError('비밀번호 변경을 마친 후 재고를 저장해 주세요.')
+    _, employees_rows = sheet_data('Emp')
+    by_id = _inventory_unique(employees_rows, '사번', 'Emp')
+    login = by_id.get(safe_str(st.session_state.get('employee_id')))
+    if not login or not active(login.get('사용여부')):
+        raise PermissionError('로그인 권한이 변경되었습니다.')
+    if safe_str(login.get('변경필요')).upper() == 'Y':
+        raise PermissionError('비밀번호 변경을 마친 후 재고를 저장해 주세요.')
+    principal = workflow_principal(user)
+    role = safe_str(principal.get('권한')).upper()
+    if role not in ('MASTER', 'USER'):
+        raise PermissionError('재고 처리 권한이 없습니다.')
+    if role == 'MASTER':
+        must_master()
+    return principal
+
+
+def _inventory_check_unit(data, key, expected_pack=None):
+    item = data['_engine']['items'].get(key[1])
+    if not item:
+        raise ValueError('품목 마스터에서 선택 품목을 찾을 수 없습니다.')
+    pack = list(pack_details(item, strict=True))
+    if expected_pack is not None:
+        try:
+            supplied = [safe_str(expected_pack[0]).upper(), safe_str(expected_pack[1]).upper(),
+                        _inventory_integer(expected_pack[2], '포장수량')]
+        except (IndexError, KeyError, TypeError):
+            raise ValueError('선택 당시의 품목 단위를 다시 확인해 주세요.')
+        if len(expected_pack) != 3 or supplied != pack:
+            raise ValueError('품목 단위 또는 포장수량이 변경되었습니다. 다시 조회해 주세요.')
+    base = pack[1].upper()
+    for row in data['stock'] + data['movements']:
+        if _inventory_key(row) == key and safe_str(row.get('재고단위')).upper() != base:
+            raise ValueError('기존 재고 이력의 기준단위가 현재 품목과 다릅니다. MASTER가 확인해 주세요.')
+    for row in data['requests']:
+        if _inventory_key(row) == key and row.get('처리상태') == '수령완료':
+            recorded = safe_str(row.get('재고기준단위')).upper()
+            if recorded and recorded != base:
+                raise ValueError('수령 당시의 재고기준단위가 현재 품목과 다릅니다.')
+    return pack
+
+
+def _inventory_access(data, actions, *, existing=False):
+    allowed = set(data['allowed_departments'].values())
+    active_codes = {r['부서코드'] for r in data['departments'] if active(r.get('사용여부'))}
+    for action in actions:
+        code = safe_str(action.get('department_code'))
+        if code not in allowed:
+            raise PermissionError('현재 권한으로 처리 가능한 부서가 아닙니다.')
+        if not existing and action.get('kind') != 'correct' and code not in active_codes:
+            raise PermissionError('사용 중인 부서에서만 새 사용량·실사를 입력할 수 있습니다.')
+
+
+def _inventory_make_plan(principal, actions, data, prepared_at):
+    if not isinstance(actions, (list, tuple)) or not actions or len(actions) > INVENTORY_MAX_BATCH:
+        raise ValueError(f'한 번에 1~{INVENTORY_MAX_BATCH}개 항목을 선택해 주세요.')
+    if any(not isinstance(a, dict) for a in actions):
+        raise ValueError('재고 입력 목록의 형식을 확인해 주세요.')
+    _inventory_access(data, actions)
+    today = _inventory_time(now()).date().isoformat()
+    prepared = _inventory_time(prepared_at)
+    if prepared is None or prepared > _inventory_time(now()) + timedelta(seconds=2):
+        raise ValueError('검토 시각을 확인할 수 없습니다. 다시 검토해 주세요.')
+    actor = safe_str(st.session_state.get('employee_id'))
+    owner = safe_str(principal.get('사번'))
+    normalized, preview, templates = [], [], []
+    original_states = {}
+    modified_rows = list(data['movements'])
+    working = data['_engine']
+    next_row = max([1] + [int(r.get('_row', 1)) for r in data['_all_movements']]) + 1
+    seen = set()
+    for index, raw in enumerate(actions):
+        kind = safe_str(raw.get('kind'))
+        if kind not in ('usage', 'count', 'correct'):
+            raise ValueError('재고 처리 종류를 확인해 주세요.')
+        key = (safe_str(raw.get('department_code')), safe_str(raw.get('item_id')))
+        if not all(key):
+            raise ValueError('부서와 품목을 선택해 주세요.')
+        pack = _inventory_check_unit(data, key, raw.get('expected_pack'))
+        original = original_states.setdefault(key, inventory_snapshot(data, *key))
+        if raw.get('expected_snapshot') and safe_str(raw['expected_snapshot']) != original['signature']:
+            raise ValueError('조회한 뒤 재고 또는 사용 기록이 변경되었습니다. 다시 조회해 주세요.')
+        quantity = _inventory_integer(raw.get('quantity'), '입력 수량', maximum=100000000)
+        if kind == 'usage' and quantity < 1:
+            raise ValueError('사용량은 1 이상이어야 합니다.')
+        memo = safe_str(raw.get('memo'))
+        if len(memo) > 1000:
+            raise ValueError('비고는 1,000자 이내로 입력해 주세요.')
+        reason = safe_str(raw.get('reason'))
+        root, revision, old_quantity = '', 0, None
+        effective_day = safe_str(raw.get('effective_date')) or today
+        if kind == 'correct':
+            root = safe_str(raw.get('usage_id'))
+            record = working['usage'].get(root)
+            if not record or (record['department_code'], record['item_id']) != key:
+                raise ValueError('정정할 원사용 기록을 다시 선택해 주세요.')
+            effective_day = safe_str(raw.get('effective_date')) or record['effective_date']
+            if _inventory_day(effective_day) != record['effective_date']:
+                raise ValueError('정정은 원사용일에 반영됩니다. 사용일을 바꿀 수 없습니다.')
+            revision, old_quantity = record['revision'], record['quantity']
+            if raw.get('expected_revision') is not None and _inventory_integer(raw['expected_revision'], '이전 개정번호') != revision:
+                raise ValueError('선택한 사용량이 이미 정정되었습니다. 다시 조회해 주세요.')
+            if not reason or len(reason) > 300:
+                raise ValueError('정정 사유를 1~300자로 입력해 주세요.')
+            if quantity == old_quantity:
+                raise ValueError('기존 사용량과 수정 사용량이 같습니다. 변경할 수량을 입력해 주세요.')
+            later = [e for e in working['events'].get(key, []) if e['kind'] == 'count' and
+                     (e['at'], e['order']) > (record['_at'], record['_event']['order'])]
+            if not data['is_master'] and (record['actor_id'] != owner or later or effective_day[:7] != today[:7]):
+                raise PermissionError('본인의 이번 달 사용 중 이후 실사로 확정되지 않은 기록만 정정할 수 있습니다. MASTER에게 요청하세요.')
+            effective_at = record['effective_at']
+        else:
+            effective_day = _inventory_day(effective_day)
+            effective_at = _inventory_effective_at(effective_day, prepared_at)
+        if effective_day > today:
+            raise ValueError('미래 날짜로 사용량이나 실사를 저장할 수 없습니다.')
+        if not data['is_master'] and effective_day[:7] != today[:7]:
+            raise PermissionError('지난달 사용량·실사 입력은 MASTER에게 요청하세요.')
+        marker = (kind, root if kind == 'correct' else key)
+        if marker in seen:
+            raise ValueError('같은 품목 또는 원사용 기록이 중복 선택되었습니다.')
+        seen.add(marker)
+        point = _inventory_time(effective_at)
+        before_state = _inventory_replay(working, key)
+        before_point = _inventory_replay(working, key, cutoff=point)
+        if effective_day == today and kind != 'correct':
+            # An undated legacy Stock baseline is valid for a current operation,
+            # even though it cannot establish a past reporting balance.
+            before_point = before_state
+        if before_state.get('ambiguous') and (kind != 'count' or effective_day != today):
+            raise ValueError('과거 수령·실사의 순서가 불명확합니다. 먼저 오늘 실물 수량을 실사로 확인해 주세요.')
+        later_counts = [e for e in working['events'].get(key, []) if e['kind'] == 'count' and e['at'] > point]
+        if kind != 'correct' and not data['is_master'] and later_counts:
+            raise PermissionError('이후 실사로 확정된 기간의 입력은 MASTER에게 요청하세요.')
+        if kind == 'usage' and not before_point['known']:
+            raise ValueError('재고가 확인되지 않은 품목입니다. 먼저 현재 실물 수량을 등록해 주세요.')
+        if kind == 'count':
+            if reason not in INVENTORY_COUNT_REASONS:
+                raise ValueError('실사 차이의 사유를 선택해 주세요.')
+            if not before_point['known'] and not before_point.get('ambiguous') and reason != '초기확인':
+                raise ValueError('최초 재고 확인은 사유를 초기확인으로 선택해 주세요.')
+            if before_point.get('ambiguous') and reason in ('사용누락', '폐기', '일치'):
+                raise ValueError('순서가 불명확한 과거 기록의 차이를 사용·폐기로 추정할 수 없습니다. 기타/원인미확인을 선택해 주세요.')
+            if reason == '일치' and (not before_point['known'] or quantity != before_point['computed_quantity']):
+                raise ValueError('실측 수량이 장부 수량과 다릅니다. 차이 사유를 선택해 주세요.')
+            if reason in ('사용누락', '폐기') and quantity > before_point['computed_quantity']:
+                raise ValueError('실물 수량이 더 많습니다. 사용누락·폐기 이외의 사유를 선택해 주세요.')
+        action = {'kind': kind, 'department_code': key[0], 'item_id': key[1], 'quantity': quantity,
+                  'effective_date': effective_day, 'effective_at': effective_at, 'memo': memo,
+                  'reason': reason, 'expected_pack': pack}
+        if raw.get('expected_snapshot'):
+            action['expected_snapshot'] = safe_str(raw['expected_snapshot'])
+        if kind == 'correct':
+            action.update(usage_id=root, expected_revision=revision)
+        temp_id = '__inventory_review_' + _inventory_digest([prepared_at, actor, owner, index, action])[:32]
+        row = {'이력ID': temp_id, '처리일시': prepared_at, '부서코드': key[0], '병원품목ID': key[1],
+               '구분': {'usage': '사용', 'count': '실사', 'correct': '사용정정'}[kind],
+               '재고단위': pack[1], '처리자사번': owner, '비고': delegated_memo(principal, memo, '재고처리'),
+               '재고처리버전': INVENTORY_LEDGER_VERSION, '적용일': effective_day, '적용일시': effective_at,
+               '실처리자사번': actor, '대상자사번': owner, '_row': next_row + index}
+        if kind == 'usage':
+            row.update(변동수량=-quantity, 사용수량=quantity, 개정번호=0,
+                       처리전재고=before_point['computed_quantity'], 처리후재고=before_point['computed_quantity'] - quantity)
+        elif kind == 'count':
+            row.update(변동수량=quantity - before_point['computed_quantity'], 실사목표=quantity, 실사사유=reason,
+                       기준수령서명=before_point['undated_receipt_signature'],
+                       처리전재고=before_point['computed_quantity'], 처리후재고=quantity)
+        else:
+            row.update(변동수량=0, 원사용ID=root, 개정번호=revision + 1, 사용수량=quantity,
+                       정정전수량=old_quantity, 정정사유=reason, 대상자사번=record['actor_id'],
+                       처리전재고=before_state['computed_quantity'], 처리후재고=before_state['computed_quantity'])
+        row = {field: value if field == '_row' else safe_str(value) for field, value in row.items()}
+        modified_rows.append(row)
+        working = _inventory_compile(data['stock'], data['requests'], modified_rows, data['items'])
+        after_state = _inventory_replay(working, key)
+        if any(e['after_known'] and e['after'] < 0 for e in after_state['events']):
+            raise ValueError('입력한 사용량으로 재고가 음수가 됩니다. 사용일과 실물 수량을 확인해 주세요.')
+        if kind == 'correct':
+            row['처리후재고'] = safe_str(after_state['computed_quantity'])
+        actual_event = next((e for e in after_state['events'] if e['id'] == temp_id), None)
+        delta = after_state['computed_quantity'] - before_state['computed_quantity']
+        point_before = before_state['quantity'] if kind == 'correct' else before_point['quantity']
+        point_after = after_state['quantity'] if kind == 'correct' else actual_event['after']
+        warnings = []
+        if later_counts or kind == 'correct' and later:
+            warnings.append('이후 확정 실사가 있어 해당 실사 이후의 현재고는 유지됩니다.')
+        if kind == 'count' and not before_point['known']:
+            warnings.append('최초 실물 수량을 현재 잔량으로 설정합니다. 기존 수령량을 다시 더하지 않습니다.')
+        preview.append({'kind': kind, 'department_code': key[0], 'item_id': key[1],
+                        'quantity': quantity, 'effective_date': effective_day, 'unit': pack[1],
+                        'reason': reason, 'before': point_before, 'after': point_after,
+                        'delta': delta, 'current_before': before_state['quantity'], 'current_after': after_state['quantity'],
+                        'current_impact': delta, 'known': before_state['known'],
+                        'protected_by_later_count': bool(later_counts or kind == 'correct' and later),
+                        'previous_quantity': old_quantity, 'usage_id': root, 'warnings': warnings})
+        normalized.append(action)
+        templates.append(row)
+    affected = sorted(original_states)
+    payload_hash = _inventory_digest({'actions': normalized, 'owner': owner, 'operator': actor})
+    signature = _inventory_digest({'payload': payload_hash,
+                                   'snapshots': [(key, original_states[key]['signature']) for key in affected],
+                                   'permission': [principal.get('권한'), sorted(data['allowed_departments'].items())],
+                                   'prepared_at': prepared_at})
+    return {'version': INVENTORY_LEDGER_VERSION, 'actions': normalized, 'preview': preview,
+            'signature': signature, 'payload_hash': payload_hash, 'prepared_at': prepared_at,
+            'owner_id': owner, 'operator_id': actor, 'rows': templates,
+            'states': {key: _inventory_replay(working, key) for key in affected}}
+
+
+def inventory_prepare(user, actions):
+    with request_write_lock():
+        principal = _inventory_principal(user)
+        data = inventory_data(principal, fresh=True)
+        normalized = []
+        for action in actions:
+            if not isinstance(action, dict):
+                raise ValueError('재고 입력 목록의 형식을 확인해 주세요.')
+            copied = dict(action)
+            copied.setdefault('department_code', copied.get('dept'))
+            copied.setdefault('item_id', copied.get('item'))
+            normalized.append(copied)
+        return _inventory_make_plan(principal, normalized, data, now())
+
+
+def _inventory_plan_identity(principal, plan, batch_id):
+    if not isinstance(plan, dict) or plan.get('version') != INVENTORY_LEDGER_VERSION or not plan.get('signature'):
+        raise ValueError('검토 결과가 없습니다. 내용을 다시 검토해 주세요.')
+    actions, rows = plan.get('actions'), plan.get('rows')
+    if (not isinstance(actions, list) or not actions or len(actions) > INVENTORY_MAX_BATCH
+            or not isinstance(rows, list) or len(rows) != len(actions)
+            or any(not isinstance(action, dict) for action in actions)
+            or any(not isinstance(row, dict) for row in rows)
+            or not re.fullmatch(r'[0-9a-f]{64}', safe_str(plan.get('signature')))
+            or not re.fullmatch(r'[0-9a-f]{64}', safe_str(plan.get('payload_hash')))):
+        raise ValueError('검토 결과 형식이 변경되었습니다. 다시 검토해 주세요.')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{8,100}', safe_str(batch_id)):
+        raise ValueError('저장 작업 식별정보를 다시 생성해 주세요.')
+    owner = safe_str(principal.get('사번'))
+    actor = safe_str(st.session_state.get('employee_id'))
+    if plan.get('owner_id') != owner or plan.get('operator_id') != actor:
+        raise PermissionError('검토한 직원 또는 로그인 계정이 변경되었습니다.')
+    if _inventory_digest({'actions': plan.get('actions'), 'owner': owner, 'operator': actor}) != plan.get('payload_hash'):
+        raise ValueError('검토한 입력 내용이 변경되었습니다. 다시 검토해 주세요.')
+
+
+def _inventory_result(data, plan, rows, *, replayed=False):
+    keys = {(a['department_code'], a['item_id']) for a in plan['actions']}
+    return {'count': len(rows), 'rows': [dict(r) for r in rows],
+            'states': {key: inventory_snapshot(data, *key) for key in keys}, 'replayed': replayed}
+
+
+def _inventory_saved_result(data, plan, batch_id):
+    found = [r for r in data['_all_movements'] if safe_str(r.get('작업ID')) == safe_str(batch_id)]
+    if not found:
+        return None
+    expected = plan['actions']
+    if len(found) != len(expected):
+        raise ValueError('일부 저장 결과만 확인되었습니다. 추가 저장 전에 MASTER가 확인해 주세요.')
+    by_ordinal = {safe_str(r.get('작업행ID')): r for r in found}
+    if len(by_ordinal) != len(found) or set(by_ordinal) != {str(i + 1) for i in range(len(expected))}:
+        raise ValueError('저장된 작업의 행 식별정보가 일치하지 않습니다.')
+    for index, action in enumerate(expected):
+        row = by_ordinal[str(index + 1)]
+        kind = action['kind']
+        matches = {'부서코드': action['department_code'], '병원품목ID': action['item_id'],
+                   '구분': {'usage': '사용', 'count': '실사', 'correct': '사용정정'}[kind],
+                   '재고단위': action['expected_pack'][1], '적용일': action['effective_date'],
+                   '적용일시': action['effective_at'], '작업해시': plan['payload_hash'],
+                   '작업행수': str(len(expected)), '실처리자사번': plan['operator_id'], '처리자사번': plan['owner_id']}
+        template = plan['rows'][index]
+        matches.update({'이력ID': uuid.uuid5(uuid.NAMESPACE_URL, 'hismedi-inventory:' + safe_str(batch_id) + ':' + str(index + 1)).hex,
+                        '재고처리버전': INVENTORY_LEDGER_VERSION, '비고': template.get('비고', ''),
+                        '대상자사번': template.get('대상자사번', ''),
+                        '처리전재고': template.get('처리전재고', ''), '처리후재고': template.get('처리후재고', '')})
+        if kind in ('usage', 'correct'):
+            matches['사용수량'] = str(action['quantity'])
+        if kind == 'usage':
+            matches['변동수량'] = str(-action['quantity'])
+        elif kind == 'count':
+            matches.update(실사목표=str(action['quantity']), 실사사유=action['reason'],
+                           기준수령서명=template.get('기준수령서명', ''))
+        else:
+            matches.update(원사용ID=action['usage_id'], 개정번호=str(action['expected_revision'] + 1),
+                           정정사유=action['reason'], 변동수량='0', 정정전수량=template.get('정정전수량', ''))
+        if any(safe_str(row.get(field)) != safe_str(value) for field, value in matches.items()):
+            raise ValueError('같은 작업ID의 저장 내용이 다르거나 변경되었습니다. 다시 저장하지 말고 MASTER가 확인해 주세요.')
+    return _inventory_result(data, plan, [by_ordinal[str(i + 1)] for i in range(len(expected))], replayed=True)
+
+
+def inventory_commit(user, plan, batch_id):
+    """Append all rows and optional header cells in one RAW values batch."""
+    with request_write_lock(), catalog_write_lock():
+        principal = _inventory_principal(user)
+        _inventory_plan_identity(principal, plan, batch_id)
+        data = inventory_data(principal, fresh=True)
+        _inventory_access(data, plan['actions'], existing=True)
+        saved = _inventory_saved_result(data, plan, batch_id)
+        if saved is not None:
+            return saved
+        reviewed = _inventory_make_plan(principal, plan['actions'], data, plan['prepared_at'])
+        if reviewed['signature'] != plan['signature']:
+            raise ValueError('검토 후 재고·사용량·권한이 변경되었습니다. 다시 검토해 주세요.')
+        headers = list(data['headers']['movements'])
+        updated = list(headers)
+        operations = []
+        for field in INVENTORY_EXTRA_HEADERS:
+            if field not in updated:
+                updated.append(field)
+                operations.append({'range': f'{colref(len(updated))}1', 'values': [[field]]})
+        start_row = max([1] + [int(r.get('_row', 1)) for r in data['_all_movements']]) + 1
+        stamp = now()
+        rows = []
+        for index, template in enumerate(reviewed['rows']):
+            row = {k: v for k, v in template.items() if not k.startswith('_')}
+            row.update(이력ID=uuid.uuid5(uuid.NAMESPACE_URL, 'hismedi-inventory:' + safe_str(batch_id) + ':' + str(index + 1)).hex,
+                       처리일시=stamp, 작업ID=safe_str(batch_id), 작업행ID=str(index + 1),
+                       작업행수=str(len(reviewed['rows'])), 작업해시=reviewed['payload_hash'])
+            row['_row'] = start_row + index
+            rows.append(row)
+        operations.append({'range': f'A{start_row}:{colref(len(updated))}{start_row + len(rows) - 1}',
+                           'values': [[safe_str(row.get(field)) for field in updated] for row in rows]})
+        # Recheck identity before the only value write. All validation precedes schema changes.
+        last_principal = _inventory_principal(user)
+        if last_principal['사번'] != principal['사번'] or last_principal.get('권한') != principal.get('권한'):
+            raise PermissionError('저장 중 사용자 권한이 변경되었습니다.')
+        if any(a['department_code'] not in set(_inventory_permissions(last_principal, fresh=True).values()) for a in reviewed['actions']):
+            raise PermissionError('저장 중 부서 권한이 변경되었습니다.')
+        sheet = ws('Hospital_Movement')
+        if len(updated) > sheet.col_count:
+            sheet.add_cols(len(updated) - sheet.col_count)
+        required_rows = start_row + len(rows) - 1
+        if required_rows > sheet.row_count:
+            sheet.add_rows(required_rows - sheet.row_count)
+        sheet.batch_update(operations, value_input_option='RAW')
+        result_data = dict(data)
+        result_data['movements'] = data['movements'] + rows
+        result_data['_engine'] = _inventory_compile(data['stock'], data['requests'], result_data['movements'], data['items'])
+        result = _inventory_result(result_data, reviewed, rows)
+    refresh()
+    return result
+
+
+def inventory_reconcile(user, plan, batch_id):
+    """Read-only recovery: return the complete matching result or None, never write."""
+    with request_write_lock():
+        principal = _inventory_principal(user)
+        _inventory_plan_identity(principal, plan, batch_id)
+        data = inventory_data(principal, fresh=True)
+        _inventory_access(data, plan['actions'], existing=True)
+        return _inventory_saved_result(data, plan, batch_id)
+
+
+# Inventory UI fragment. Depends on the existing app and inventory backend helpers.
+
+def _inventory_number_column(label, **kwargs):
+    try:
+        return st.column_config.NumberColumn(label, alignment='center', **kwargs)
+    except TypeError:
+        return st.column_config.NumberColumn(label, **kwargs)
+
+
+def _inventory_text_column(label, **kwargs):
+    try:
+        return st.column_config.TextColumn(label, alignment='center', **kwargs)
+    except TypeError:
+        return st.column_config.TextColumn(label, **kwargs)
+
+
+def _inventory_ui_key(prefix, user, department_code=None, item_id=None):
+    identity = '|'.join((safe_str(st.session_state.get('employee_id')), safe_str(user.get('사번')),
+                         safe_str(department_code) or 'all', safe_str(item_id) or 'all'))
+    return prefix + '_' + hashlib.sha256(identity.encode()).hexdigest()[:12]
+
+
+def _inventory_ui_state(key):
+    return st.session_state.setdefault(key, {'epoch': 0, 'plan': None, 'draft': {},
+                                              'tokens': {}, 'error': '', 'notice': ''})
+
+
+def _inventory_pending_key():
+    return 'hm_inventory_pending_' + safe_str(st.session_state.get('employee_id'))
+
+
+def _inventory_refresh_key():
+    return 'hm_inventory_refresh_' + safe_str(st.session_state.get('employee_id'))
+
+
+def _inventory_ui_complete(key, result):
+    state = _inventory_ui_state(key)
+    count = result.get('count', len(state.get('plan', {}).get('actions', [])))
+    message = f'{count:,}건 저장 완료 · 사용내역과 현재 재고를 갱신했습니다.'
+    state.update({'plan': None, 'draft': {}, 'tokens': {}, 'error': '', 'notice': message,
+                  'epoch': state['epoch'] + 1, 'result': result})
+    st.session_state.pop(_inventory_pending_key(), None)
+    st.session_state['hm_notice'] = message
+    st.session_state['hm_inventory_notice_' + safe_str(st.session_state.get('employee_id'))] = message
+    # Consumed once at the next UI entry. No fragment rerun or repeated trigger.
+    st.session_state[_inventory_refresh_key()] = True
+    refresh()
+
+
+def _inventory_ui_commit(key, confirmation_key, user):
+    state = _inventory_ui_state(key)
+    if st.session_state.get(_inventory_pending_key()):
+        state['error'] = '직전 저장의 등록 결과를 먼저 확인하세요.'
+        return
+    if not st.session_state.get(confirmation_key):
+        state['error'] = '수량·날짜·변경 내용을 확인한 뒤 확인란에 체크하세요.'
+        return
+    if not state.get('plan') or not state.get('batch_id'):
+        state['error'] = '입력 내용을 다시 검토하세요.'
+        return
+    try:
+        result = inventory_commit(user, state['plan'], state['batch_id'])
+    except (ValueError, PermissionError) as exc:
+        state['error'] = str(exc)
+    except Exception:
+        LOGGER.exception('Inventory save response could not be confirmed')
+        state['error'] = ''
+        st.session_state[_inventory_pending_key()] = {
+            'state_key': key, 'batch_id': state['batch_id'], 'user': dict(user),
+        }
+    else:
+        _inventory_ui_complete(key, result)
+
+
+def _inventory_ui_reconcile(user):
+    pending = st.session_state.get(_inventory_pending_key())
+    if not pending:
+        return
+    state = _inventory_ui_state(pending['state_key'])
+    try:
+        result = inventory_reconcile(user, state['plan'], pending['batch_id'])
+    except (ValueError, PermissionError) as exc:
+        state['error'] = str(exc)
+    except Exception:
+        LOGGER.exception('Inventory result lookup failed')
+        state['error'] = '등록 결과를 조회하지 못했습니다. 잠시 후 다시 확인하세요.'
+    else:
+        if result is not None:
+            _inventory_ui_complete(pending['state_key'], result)
+        else:
+            # Retain the token assigned to these inputs; this is a read-only check.
+            state['plan'] = None
+            state['error'] = ''
+            state['notice'] = '해당 저장 건은 조회되지 않았습니다. 입력 내용을 다시 검토해 주세요.'
+            state['epoch'] += 1
+            st.session_state.pop(_inventory_pending_key(), None)
+            refresh()
+
+
+def _inventory_ui_gate(user, prefix):
+    if st.session_state.pop(_inventory_refresh_key(), False):
+        st.rerun()
+    pending = st.session_state.get(_inventory_pending_key())
+    if not pending:
+        notice = st.session_state.pop('hm_inventory_notice_' + safe_str(st.session_state.get('employee_id')), '')
+        if notice:
+            st.success(notice)
+        return False
+    state = _inventory_ui_state(pending['state_key'])
+    st.warning('직전 재고 저장의 응답을 확인하지 못했습니다. 등록 결과를 확인할 때까지 추가 저장이 중지됩니다.')
+    if state.get('error'):
+        st.error(state['error'])
+    st.caption('결과 확인은 저장된 기록을 조회합니다. 같은 내용을 다시 저장하지 않습니다.')
+    st.button('등록 결과 확인', key=prefix + '_reconcile', type='primary',
+              on_click=_inventory_ui_reconcile, args=(user,))
+    return True
+
+
+def _inventory_ui_back(key):
+    state = _inventory_ui_state(key)
+    state['plan'] = None
+    state['error'] = ''
+    state['epoch'] += 1
+
+
+def _inventory_ui_reload(key):
+    for candidate in (key, key + '_usage', key + '_count', key + '_add'):
+        if candidate in st.session_state:
+            state = _inventory_ui_state(candidate)
+            state['plan'] = None
+            state['error'] = ''
+            state['epoch'] += 1
+    refresh()
+
+
+def _inventory_ui_day(value, fallback=None):
+    from datetime import date
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = safe_str(value)[:10]
+    return date.fromisoformat(text) if text else (fallback or date.fromisoformat(now()[:10]))
+
+
+def _inventory_quantity(value, *, allow_zero=False):
+    import math
+    if value is None or value is pd.NA or isinstance(value, float) and math.isnan(value):
+        return None
+    if isinstance(value, bool):
+        raise ValueError('수량은 정수로 입력하세요.')
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value) or int(value) != value:
+            raise ValueError('수량은 정수로 입력하세요.')
+        amount = int(value)
+    else:
+        text = safe_str(value)
+        if not text:
+            return None
+        if not re.fullmatch(r'(?:0|[1-9]\d*|[1-9]\d{0,2}(?:,\d{3})+)', text):
+            raise ValueError('수량은 정수로 입력하세요.')
+        amount = int(text.replace(',', ''))
+    if amount < (0 if allow_zero else 1) or amount > 100000000:
+        raise ValueError('수량은 ' + ('0' if allow_zero else '1') + '부터 100,000,000까지 입력하세요.')
+    return amount
+
+
+def _inventory_set_plan(key, user, actions):
+    if st.session_state.get(_inventory_pending_key()):
+        raise ValueError('직전 저장의 등록 결과를 먼저 확인하세요.')
+    if not actions:
+        raise ValueError('처리할 품목의 수량을 입력하세요. 빈칸인 행은 저장하지 않습니다.')
+    state = _inventory_ui_state(key)
+    plan = inventory_prepare(user, actions)
+    fingerprint = hashlib.sha256(json.dumps(actions, ensure_ascii=False, sort_keys=True,
+                                           separators=(',', ':'), default=str).encode()).hexdigest()
+    state['batch_id'] = state['tokens'].setdefault(fingerprint, uuid.uuid4().hex)
+    state['plan'] = plan
+    state['error'] = ''
+    state['notice'] = ''
+
+
+def _inventory_plan_panel(user, key, items):
+    state = _inventory_ui_state(key)
+    plan = state.get('plan')
+    if not plan:
+        return
+    lookup = {safe_str(item.get('병원품목ID')): item for item in items}
+    previews = []
+    kind_names = {'usage': '사용량 추가', 'count': '재고 확인', 'correct': '사용량 정정'}
+    for index, preview in enumerate(plan.get('preview', [])):
+        action = plan.get('actions', [])[index] if index < len(plan.get('actions', [])) else {}
+        item_id = safe_str(preview.get('item_id') or action.get('item_id'))
+        item = lookup.get(item_id, {})
+        warnings = list(preview.get('warnings') or [])
+        if preview.get('protected_by_later_count'):
+            warnings.append('이후 실측수량을 유지하도록 정정합니다.')
+        previews.append({
+            '품명': item.get('관리품명', item_id), '규격': item.get('관리규격', ''),
+            '작업': kind_names.get(preview.get('kind') or action.get('kind'), ''),
+            '기준일': safe_str(preview.get('effective_date') or action.get('effective_date')),
+            '기존 사용량': preview.get('previous_quantity'),
+            '입력수량': preview.get('quantity', action.get('quantity')),
+            '기준단위': preview.get('unit', ''), '처리 전': preview.get('before'),
+            '처리 후': preview.get('after'), '현재고 영향': preview.get('current_impact', preview.get('delta')),
+            '사유': preview.get('reason', action.get('reason', '')),
+            '확인사항': ' / '.join(map(str, warnings)),
+        })
+    st.markdown('#### 입력 내용 확인')
+    st.caption('검토한 내용을 저장합니다. 수정하려면 입력 화면으로 돌아가세요.')
+    if previews:
+        numeric = {'기존 사용량', '입력수량', '처리 전', '처리 후', '현재고 영향'}
+        config = {name: _inventory_number_column(name, format='%d', width=100) for name in numeric}
+        config.update({'품명': st.column_config.TextColumn('품명', width=280),
+                       '규격': st.column_config.TextColumn('규격', width=140),
+                       '기준단위': _inventory_text_column('기준단위', width=80),
+                       '확인사항': st.column_config.TextColumn('확인사항', width=330)})
+        st.dataframe(pd.DataFrame(previews), hide_index=True, use_container_width=True,
+                     height=min(420, 75 + 35 * len(previews)), column_config=config)
+    for warning in plan.get('warnings', []):
+        st.warning(str(warning))
+    if state.get('error'):
+        st.error(state['error'])
+    token = hashlib.sha256(safe_str(plan.get('signature')).encode()).hexdigest()[:16]
+    confirm_key = key + '_confirm_' + token
+    with st.form(key + '_commit_form_' + token):
+        st.checkbox('날짜·수량·사유와 재고 변동을 확인했습니다.', key=confirm_key)
+        st.form_submit_button('확인 후 저장', type='primary', use_container_width=True,
+                              disabled=bool(st.session_state.get('preview_user')),
+                              on_click=_inventory_ui_commit, args=(key, confirm_key, user))
+    st.button('입력 내용 다시 수정', key=key + '_back_' + token,
+              on_click=_inventory_ui_back, args=(key,))
+
+
+def _inventory_view_rows(data, items, department_code=None):
+    today = _inventory_ui_day(now())
+    allowed = data['allowed_departments']
+    names = {code: name for name, code in allowed.items()}
+    codes = {department_code} if department_code else set(names)
+    lookup = {safe_str(item.get('병원품목ID')): item for item in items}
+    period = inventory_period(data, str(today.replace(day=1)), str(today),
+                              department_codes=codes, item_ids=set(lookup))
+    monthly = {(row['department_code'], row['item_id']): row for row in period}
+    keys = [(department_code, item_id) for item_id in lookup] if department_code else sorted(
+        (code, item_id) for code, item_id in data.get('states', {}) if code in codes and item_id in lookup
+    )
+    output = []
+    for code, item_id in keys:
+        item = lookup[item_id]
+        snapshot = inventory_snapshot(data, code, item_id)
+        month = monthly.get((code, item_id), {})
+        quantity = snapshot.get('quantity')
+        known = bool(snapshot.get('known'))
+        warnings = list(snapshot.get('warnings') or [])
+        if snapshot.get('computed_quantity', 0) < 0:
+            status = '재고 확인 필요'
+        elif not known:
+            status = '미확인'
+        elif quantity == 0:
+            status = '확인된 0'
+        else:
+            status = '보유'
+        if warnings:
+            status += ' · 확인 필요'
+        output.append({
+            '_item': item, '_snapshot': snapshot, '_department_code': code, '_item_id': item_id,
+            '부서': names.get(code, code), '품명': safe_str(item.get('관리품명')),
+            '규격': safe_str(item.get('관리규격')), '기준단위': snapshot.get('unit', ''),
+            '이번달 수령': month.get('received', 0), '이번달 사용': month.get('used', 0),
+            '현재고': quantity if known else None,
+            '최근 재고확인': safe_str(snapshot.get('last_count_at')).replace('T', ' ')[:16],
+            '상태': status,
+        })
+    return output
+
+
+def _inventory_status_frame(rows, key):
+    fields = ['부서', '품명', '규격', '기준단위', '이번달 수령', '이번달 사용', '현재고', '최근 재고확인', '상태']
+    frame = pd.DataFrame([{field: row.get(field) for field in fields} for row in rows], columns=fields)
+    config = {'품명': st.column_config.TextColumn('품명', width=320),
+              '규격': st.column_config.TextColumn('규격', width=150),
+              '기준단위': _inventory_text_column('기준단위', width=70),
+              '부서': _inventory_text_column('부서', width=115),
+              '최근 재고확인': _inventory_text_column('최근 재고확인', width=150),
+              '상태': _inventory_text_column('상태', width=125)}
+    for field in ('이번달 수령', '이번달 사용', '현재고'):
+        config[field] = _inventory_number_column(field, format='%d', width=100)
+    return st.dataframe(frame, hide_index=True, use_container_width=True, height=560, row_height=34,
+                        column_config=config, on_select='rerun', selection_mode='single-row', key=key)
+
+
+def _inventory_entry_panel(user, data, rows, kind, key, *, date_default=None):
+    state = _inventory_ui_state(key)
+    items = [row['_item'] for row in rows]
+    if state.get('plan'):
+        _inventory_plan_panel(user, key, items)
+        return
+    if state.get('notice'):
+        st.success(state['notice'])
+    if state.get('error'):
+        st.error(state['error'])
+    if not rows:
+        st.info('현재 조건에 해당하는 품목이 없습니다.')
+        return
+    usage = kind == 'usage'
+    today = _inventory_ui_day(now())
+    if usage:
+        if key + '_basis' not in st.session_state:
+            st.session_state[key + '_basis'] = state.get('basis', '재고기준단위')
+        basis = st.radio('수량 입력 기준', ['재고기준단위', '관리단위(포장)'], horizontal=True,
+                         key=key + '_basis', help='수량을 입력하기 전에 기준을 선택하세요. 포장 수량은 재고기준단위로 환산합니다.')
+        state['basis'] = basis
+        st.caption('이번에 추가로 기록할 사용량을 입력하세요. 빈칸인 품목은 저장하지 않습니다.')
+    else:
+        basis = '재고기준단위'
+        st.caption('실제로 센 수량을 입력하세요. 빈칸은 미입력, 0은 재고가 없음을 확인한 값입니다.')
+        st.caption('「사용누락」은 차이만 사용량에 한 번 반영합니다. 폐기·기타 차이는 사용량과 구분합니다.')
+    quantity_label = '이번 사용량' if usage else '실측수량'
+    values = []
+    for row in rows:
+        snapshot = row['_snapshot']
+        pack = snapshot.get('pack')
+        previous = state['draft'].get(row['_item_id'], {})
+        entry_unit = pack[0] if usage and basis == '관리단위(포장)' and pack else snapshot.get('unit', '')
+        conversion = f'1 {pack[0]} = {pack[2]:,} {pack[1]}' if pack else '단위 설정 필요'
+        record = {'품명': row['품명'], '규격': row['규격'], '현재고': row['현재고'],
+                  '기준단위': row['기준단위'], '입력단위': entry_unit, '환산': conversion,
+                  quantity_label: previous.get('quantity'), '비고': previous.get('memo', ''), '상태': row['상태']}
+        if not usage:
+            record['실사사유'] = previous.get('reason') or ('초기확인' if not snapshot.get('known') else '')
+        values.append(record)
+    frame = pd.DataFrame(values)
+    frame[quantity_label] = pd.array(frame[quantity_label], dtype='Float64')
+    config = {'품명': st.column_config.TextColumn('품명', width=300),
+              '규격': st.column_config.TextColumn('규격', width=150),
+              '현재고': _inventory_number_column('현재고', format='%d', width=90),
+              '기준단위': _inventory_text_column('기준단위', width=70),
+              '입력단위': _inventory_text_column('입력단위', width=75),
+              '환산': _inventory_text_column('환산', width=160),
+              quantity_label: _inventory_number_column(quantity_label, min_value=1 if usage else 0,
+                                                        max_value=100000000, step=1, format='%d', width=110),
+              '비고': st.column_config.TextColumn('비고', width=220, max_chars=1000),
+              '상태': _inventory_text_column('상태', width=120)}
+    if not usage:
+        config['실사사유'] = st.column_config.SelectboxColumn('실사사유', width=140,
+            options=['', '사용누락', '폐기', '기타/원인미확인', '일치', '초기확인'])
+    editable = {quantity_label, '비고'} | ({'실사사유'} if not usage else set())
+    fingerprint = hashlib.sha256('|'.join(row['_item_id'] for row in rows).encode()).hexdigest()[:12]
+    slot = st.empty()
+    with slot.container():
+        with st.form(key + '_entry_form_' + str(state['epoch']) + '_' + fingerprint):
+            operation_day = st.date_input('원래 사용일' if usage else '실제 재고를 확인한 날짜',
+                value=_inventory_ui_day(state.get('effective_date'), date_default or today), max_value=today,
+                key=key + '_date_' + str(state['epoch']))
+            edited = st.data_editor(frame, hide_index=True, use_container_width=True,
+                height=510 if len(rows) > 7 else min(360, 90 + 38 * len(rows)), row_height=34,
+                column_config=config, num_rows='fixed', disabled=[column for column in frame.columns if column not in editable],
+                key=key + '_editor_' + str(state['epoch']) + '_' + fingerprint)
+            submitted = st.form_submit_button('입력 내용 검토', type='primary', use_container_width=True,
+                disabled=bool(st.session_state.get('preview_user')))
+    if submitted:
+        try:
+            state['effective_date'] = str(operation_day)
+            actions = []
+            entered = edited.to_dict('records')
+            if len(entered) != len(rows):
+                raise ValueError('품목 목록이 변경되었습니다. 화면을 다시 확인하세요.')
+            for row, value in zip(rows, entered):
+                raw = value.get(quantity_label)
+                memo = safe_str(value.get('비고'))
+                reason = safe_str(value.get('실사사유'))
+                state['draft'][row['_item_id']] = {'quantity': raw, 'memo': memo, 'reason': reason}
+                quantity = _inventory_quantity(raw, allow_zero=not usage)
+                if quantity is None:
+                    continue
+                snapshot = row['_snapshot']
+                pack = snapshot.get('pack')
+                if not pack:
+                    raise ValueError(row['품명'] + ': 관리단위·포장수량을 먼저 확인하세요.')
+                if usage and basis == '관리단위(포장)':
+                    quantity *= int(pack[2])
+                    if quantity > 100000000:
+                        raise ValueError(row['품명'] + ': 환산수량이 입력 범위를 초과합니다.')
+                action = {'kind': kind, 'department_code': row['_department_code'], 'item_id': row['_item_id'],
+                          'quantity': quantity, 'effective_date': str(operation_day), 'memo': memo,
+                          'expected_pack': list(pack), 'expected_snapshot': snapshot['signature']}
+                if not usage:
+                    if not snapshot.get('known'):
+                        reason = '초기확인'
+                    elif quantity == snapshot.get('quantity') and not reason:
+                        reason = '일치'
+                    if not reason:
+                        raise ValueError(row['품명'] + ': 실사 차이의 사유를 선택하세요.')
+                    action['reason'] = reason
+                actions.append(action)
+            _inventory_set_plan(key, user, actions)
+        except (ValueError, PermissionError) as exc:
+            state['error'] = str(exc)
+            st.error(state['error'])
+        except Exception:
+            LOGGER.exception('Inventory entry review failed')
+            state['error'] = '입력 내용을 검토하지 못했습니다. 연결 상태를 확인한 뒤 다시 검토하세요.'
+            st.error(state['error'])
+        else:
+            slot.empty()
+            _inventory_plan_panel(user, key, items)
+
+
+def _inventory_movement_history(data, department_code, item_id, *, start=None, end=None):
+    start_text, end_text = safe_str(start)[:10], safe_str(end)[:10]
+    records = []
+    def optional_quantity(value):
+        text = safe_str(value).replace(',', '')
+        return int(text) if text else None
+    for row in data.get('movements', []):
+        if row.get('부서코드') != department_code or row.get('병원품목ID') != item_id:
+            continue
+        day = safe_str(row.get('적용일') or row.get('처리일시'))[:10]
+        if start_text and day < start_text or end_text and day > end_text:
+            continue
+        correction = bool(safe_str(row.get('정정전수량'))) or '정정' in safe_str(row.get('구분'))
+        records.append({'적용일': day, '기록일시': safe_str(row.get('처리일시')).replace('T', ' ')[:19],
+                        '내용': row.get('구분', ''), '기록된 재고변동': optional_quantity(row.get('변동수량')) or 0,
+                        '단위': row.get('재고단위', ''),
+                        '정정 전 사용량': optional_quantity(row.get('정정전수량')) if correction else None,
+                        '정정 후 사용량': optional_quantity(row.get('사용수량')) if correction else None,
+                        '실측수량': optional_quantity(row.get('실사목표')),
+                        '사유': row.get('정정사유') or row.get('실사사유', ''),
+                        '처리자': row.get('실처리자사번') or row.get('처리자사번', ''),
+                        '대상직원': row.get('대상자사번', ''), '비고': row.get('비고', '')})
+    for row in data.get('requests', []):
+        if row.get('부서코드') != department_code or row.get('병원품목ID') != item_id or row.get('처리상태') != '수령완료':
+            continue
+        day = safe_str(row.get('수령일'))[:10]
+        if start_text and day < start_text or end_text and day > end_text:
+            continue
+        quantity = posint(row.get('출고수량') or row.get('신청수량')) * posint(row.get('환산수량') or '1')
+        records.append({'적용일': day, '기록일시': safe_str(row.get('수령일')).replace('T', ' ')[:19], '내용': '수령',
+                        '기록된 재고변동': quantity, '단위': row.get('재고기준단위', ''),
+                        '정정 전 사용량': None, '정정 후 사용량': None, '실측수량': None, '사유': '',
+                        '처리자': row.get('수령자', ''), '대상직원': '', '비고': row.get('비고', '')})
+    if not records:
+        st.info('조회 기간의 재고 변동 기록이 없습니다.')
+        return
+    records.sort(key=lambda row: row['기록일시'], reverse=True)
+    st.caption('재고 입력·정정 기록과 수령 기록입니다. 실제 사용 합계는 위 사용내역의 최신 정정값을 기준으로 합니다.')
+    st.caption('이후 실측수량을 보존한 정정은 사용량이 바뀌어도 현재고 변동이 0일 수 있습니다. 정정 전·후 수량과 사유를 확인하세요.')
+    st.dataframe(pd.DataFrame(records), hide_index=True, use_container_width=True, height=320,
+        column_config={'기록된 재고변동': _inventory_number_column('기록된 재고변동', format='%d'),
+                       '정정 전 사용량': _inventory_number_column('정정 전 사용량', format='%d'),
+                       '정정 후 사용량': _inventory_number_column('정정 후 사용량', format='%d'),
+                       '실측수량': _inventory_number_column('실측수량', format='%d'),
+                       '단위': _inventory_text_column('단위'), '처리자': _inventory_text_column('처리자')})
+
+
+def render_usage_history(user, department_code, item_id=None, *, date_from=None, date_to=None,
+                         prefix='usage_history', data=None):
+    key = _inventory_ui_key(prefix, user, department_code, item_id)
+    if _inventory_ui_gate(user, key):
+        return
+    state = _inventory_ui_state(key)
+    data = data if data is not None else inventory_data(user)
+    allowed = data['allowed_departments']
+    if department_code not in set(allowed.values()):
+        st.warning('사용내역을 볼 업무부서를 선택하세요.')
+        return
+    today = _inventory_ui_day(now())
+    start = _inventory_ui_day(date_from, today.replace(day=1))
+    end = _inventory_ui_day(date_to, today)
+    if start > end:
+        st.warning('조회 시작일과 종료일을 확인하세요.')
+        return
+    lookup = {safe_str(item.get('병원품목ID')): item for item in data['items']}
+    records = inventory_usage_records(data, department_code=department_code, item_id=item_id,
+                                      start=str(start), end=str(end))
+    st.caption(f'{start} ~ {end} · 사용일 기준 · 정정한 기록은 최신 수량으로 표시합니다.')
+    st.button('내역 다시 조회', key=key + '_reload', on_click=_inventory_ui_reload, args=(key,))
+    if state.get('notice'):
+        st.success(state['notice'])
+    if state.get('plan'):
+        _inventory_plan_panel(user, key, data['items'])
+        return
+    if records:
+        names = {safe_str(row.get('사번')): safe_str(row.get('이름')) for row in data.get('employees', [])}
+        display = []
+        for record in records:
+            item = lookup.get(record['item_id'], {})
+            actor = safe_str(record.get('actor_id'))
+            display.append({'사용일': record['effective_date'], '품명': item.get('관리품명', record['item_id']),
+                '규격': item.get('관리규격', ''), '사용량': record['quantity'], '단위': record['unit'],
+                '입력방법': '실사 확인 사용' if record.get('source') == 'estimated' else '사용량 입력',
+                '입력자': names.get(actor, actor), '정정': int(record.get('revision') or 0),
+                '마지막 정정': safe_str(record.get('corrected_at')).replace('T', ' ')[:19],
+                '정정 안내': record.get('correction_hint', ''), '비고': record.get('memo', '')})
+        if any(record.get('source') == 'estimated' for record in records):
+            st.caption('「실사 확인 사용」은 재고 확인에서 파악한 사용누락분입니다. 직접 입력한 사용과 합산하며, 해당 실사 이력에서 근거를 확인할 수 있습니다.')
+        st.dataframe(pd.DataFrame(display), hide_index=True, use_container_width=True,
+            height=min(380, 85 + len(display) * 35),
+            column_config={'품명': st.column_config.TextColumn('품명', width=280),
+                '사용량': _inventory_number_column('사용량', format='%d', width=85),
+                '정정': _inventory_number_column('정정', format='%d', width=60),
+                '단위': _inventory_text_column('단위', width=70)})
+        mapping = {record['usage_id']: record for record in records}
+        choice_key = key + '_record_' + str(state['epoch'])
+        if st.session_state.get(choice_key) not in mapping:
+            st.session_state.pop(choice_key, None)
+        chosen_id = st.selectbox('정정할 사용기록', list(mapping), index=None,
+            format_func=lambda record_id: (f"{mapping[record_id]['effective_date']} · "
+                f"{lookup.get(mapping[record_id]['item_id'], {}).get('관리품명', mapping[record_id]['item_id'])} · "
+                f"{mapping[record_id]['quantity']:,} {mapping[record_id]['unit']} · "
+                f"{safe_str(mapping[record_id].get('actor_id'))} · {record_id[:8]}"), key=choice_key)
+        if chosen_id:
+            record = mapping[chosen_id]
+            if not record.get('can_correct'):
+                st.info(record.get('correction_hint') or '이 기록은 현재 계정에서 정정할 수 없습니다.')
+            else:
+                slot = st.empty()
+                with slot.container():
+                    token = hashlib.sha256((chosen_id + str(record.get('revision'))).encode()).hexdigest()[:12]
+                    with st.form(key + '_correction_form_' + token):
+                        st.caption(f"원사용일 {record['effective_date']} · 현재 기록 {record['quantity']:,} {record['unit']}")
+                        amount = st.number_input('정정할 사용량', min_value=0, max_value=100000000,
+                            value=int(record['quantity']), step=1, key=key + '_correct_qty_' + token)
+                        reason = st.text_input('정정 사유 (필수)', max_chars=300, key=key + '_correct_reason_' + token)
+                        st.caption('0은 잘못 입력한 사용량을 취소하는 정정입니다. 원래 사용일과 이전 기록은 보존합니다.')
+                        submitted = st.form_submit_button('정정 내용 검토', type='primary',
+                            disabled=bool(st.session_state.get('preview_user')))
+                if submitted:
+                    try:
+                        if not reason.strip():
+                            raise ValueError('정정 사유를 입력하세요.')
+                        action = {'kind': 'correct', 'department_code': department_code,
+                            'item_id': record['item_id'], 'usage_id': record['usage_id'],
+                            'quantity': int(amount), 'effective_date': record['effective_date'],
+                            'reason': reason.strip(), 'memo': record.get('memo', ''),
+                            'expected_revision': record.get('revision')}
+                        _inventory_set_plan(key, user, [action])
+                    except (ValueError, PermissionError) as exc:
+                        state['error'] = str(exc)
+                        st.error(str(exc))
+                    except Exception:
+                        LOGGER.exception('Usage correction review failed')
+                        st.error('정정 내용을 검토하지 못했습니다. 다시 확인해 주세요.')
+                    else:
+                        slot.empty()
+                        _inventory_plan_panel(user, key, data['items'])
+                        return
+    else:
+        st.info('조회 기간에 기록된 사용량이 없습니다.')
+    if item_id and item_id in lookup:
+        with st.expander('누락된 사용량 추가 입력', expanded=not records):
+            st.caption('이미 기록한 사용량에 추가되는 수량입니다. 원래 사용한 날짜를 선택하세요.')
+            rows = _inventory_view_rows(data, [lookup[item_id]], department_code)
+            _inventory_entry_panel(user, data, rows, 'usage', key + '_add', date_default=min(today, end))
+        with st.expander('수령·재고 변동 기록'):
+            _inventory_movement_history(data, department_code, item_id, start=start, end=end)
+
+
+def render_inventory_hub(user, items, department_name=None, department_code=None, prefix='inventory',
+                          *, positive_only=False, data=None):
+    key = _inventory_ui_key(prefix, user, department_code)
+    hub_state = _inventory_ui_state(key)
+    if _inventory_ui_gate(user, key):
+        return
+    try:
+        data = data if data is not None else inventory_data(user)
+        allowed = data['allowed_departments']
+        if department_code is not None and department_code not in set(allowed.values()):
+            raise PermissionError('현재 업무부서의 재고를 조회할 권한이 없습니다.')
+        rows = _inventory_view_rows(data, items, department_code)
+    except (ValueError, PermissionError) as exc:
+        st.error(str(exc))
+        return
+    except Exception:
+        LOGGER.exception('Inventory overview read failed')
+        st.error('재고 정보를 불러오지 못했습니다. 다시 확인해 주세요.')
+        return
+    heading = department_name if department_code else '전체 허용부서'
+    st.markdown('#### ' + escape(heading or department_code or '') + ' · 사용·재고')
+    st.caption('위 공통 품목검색과 분류 조건이 그대로 적용됩니다. 수량은 각 품목의 재고기준단위입니다.')
+    st.button('재고 다시 조회', key=key + '_reload', on_click=_inventory_ui_reload, args=(key,))
+    a, b, c = st.columns(3)
+    positive_items = {row['_item_id'] for row in rows if row['현재고'] is not None and row['현재고'] > 0}
+    centered_metric(a, '현재고 있는 품목', f'{len(positive_items):,}')
+    centered_metric(b, '재고 미확인', f"{sum(not row['_snapshot'].get('known') for row in rows):,}건")
+    centered_metric(c, '재고 확인 필요', f"{sum(row['_snapshot'].get('computed_quantity', 0) < 0 or bool(row['_snapshot'].get('warnings')) for row in rows):,}건")
+    mode_key = key + '_mode'
+    if mode_key not in st.session_state:
+        st.session_state[mode_key] = hub_state.get('mode', '현황')
+    mode = st.radio('재고 작업', ['현황', '사용량 입력', '재고조사'], horizontal=True, key=mode_key)
+    hub_state['mode'] = mode
+    filter_key = key + '_filter'
+    if positive_only:
+        st.session_state[filter_key] = '현재고 있는 품목'
+    elif filter_key not in st.session_state:
+        st.session_state[filter_key] = hub_state.get('filter', '전체 품목')
+    choice = st.radio('재고 표시', ['전체 품목', '현재고 있는 품목', '미확인·0개', '확인 필요'],
+                       horizontal=True, key=filter_key)
+    hub_state['filter'] = choice
+    if choice == '현재고 있는 품목':
+        visible = [row for row in rows if row['현재고'] is not None and row['현재고'] > 0]
+    elif choice == '미확인·0개':
+        visible = [row for row in rows if row['현재고'] in (None, 0)]
+    elif choice == '확인 필요':
+        visible = [row for row in rows if row['_snapshot'].get('computed_quantity', 0) < 0 or row['_snapshot'].get('warnings')]
+    else:
+        visible = rows
+    if not department_code:
+        st.caption('전체 부서에서는 재고 기록이 있는 부서·품목을 표시합니다. 사용량 입력과 재고조사는 업무부서를 선택한 뒤 진행하세요.')
+    if mode != '현황':
+        if not department_code:
+            st.info('위 업무부서에서 한 부서를 선택하세요.')
+            if visible:
+                _inventory_status_frame(visible, key + '_all_departments_view_' + str(st.session_state.get('hm_grid_epoch', 0)))
+            return
+        kind = 'usage' if mode == '사용량 입력' else 'count'
+        state_key = key + '_' + kind
+        state = _inventory_ui_state(state_key)
+        context = hashlib.sha256('|'.join(row['_item_id'] for row in visible).encode()).hexdigest()
+        if state.get('context') != context:
+            state['plan'] = None
+            state['context'] = context
+        _inventory_entry_panel(user, data, visible, kind, state_key)
+        return
+    st.caption('빈 현재고는 미확인입니다. 확인된 0과 구분합니다. 행을 선택하면 사용내역·정정과 변동 기록을 볼 수 있습니다.')
+    if not visible:
+        st.info('현재 조건에 해당하는 품목이 없습니다.')
+        return
+    fingerprint = hashlib.sha256('|'.join(row['_department_code'] + ':' + row['_item_id'] for row in visible).encode()).hexdigest()[:12]
+    event = _inventory_status_frame(visible, key + '_grid_' + fingerprint + '_' + str(st.session_state.get('hm_grid_epoch', 0)))
+    selection = event.selection.rows
+    if selection and 0 <= selection[0] < len(visible):
+        row = visible[selection[0]]
+        st.markdown('#### ' + escape(row['품명']) + ' · ' + escape(row['부서']))
+        if row['_snapshot'].get('warnings'):
+            st.warning(' / '.join(map(str, row['_snapshot']['warnings'])))
+        render_usage_history(user, row['_department_code'], row['_item_id'],
+                             prefix=prefix + '_history', data=data)
+
+
+def render_inventory(user, preselected=None, selected_department=None):
+    dependencies = department_options(user)
+    if not dependencies:
+        st.warning('배정된 부서가 없습니다.')
+        return
+    department = selected_department if selected_department in dependencies else st.selectbox(
+        '업무부서', list(dependencies), key='inventory_compat_department_' + safe_str(user.get('사번')))
+    items = [preselected] if preselected is not None else catalog()[1]
+    prefix = 'inventory_compat_' + (safe_str(preselected.get('병원품목ID')) if preselected else 'all')
+    render_inventory_hub(user, items, department, dependencies[department], prefix=prefix)
+
+
+@st.dialog('사용·재고', width='large')
+def stock_popup(user, item, dept):
+    render_inventory(user, preselected=item, selected_department=dept)
+
+
+def open_held_inventory():
+    """Open the selected department's positive stock, clearing catalog filters."""
+    st.session_state['hm_action']='사용·재고'
+    st.session_state['hm_inventory_positive_only']=True
+    st.session_state['hm_scope']='전체 품목'
+    st.session_state['hm_query']=''
+    st.session_state['hm_major']='전체'
+    st.session_state['hm_middle']='전체'
+    st.session_state['hm_active']=False
+
+
+def render_workspace_header(user):
+    """Summary follows the selected department; held stock counts unique items."""
+    _,items=catalog()
+    deps=_inventory_permissions(user)
+    selected=st.session_state.get('hm_dept','전체')
+    codes={deps[selected]} if selected in deps else set(deps.values())
+    label=selected if selected in deps else '전체 부서'
+    _,requests=load_requests()
+    _,stock=load_inventory()
+    req=[r for r in requests if r.get('부서코드') in codes]
+    holdings=[r for r in stock if r.get('부서코드') in codes]
+    movements=[r for r in movement_rows()[1] if r.get('부서코드') in codes]
+    balances=stock_totals(holdings,req,movements)
+    held={iid for (dc,iid),quantity in balances.items() if quantity>0}
+    negative={iid for (dc,iid),quantity in balances.items() if quantity<0}
+    heading,a,b,c,d=st.columns([4.3,1.2,1.2,1.2,1.5],vertical_alignment='center',gap='small')
+    with heading:
+        st.markdown('### HISMEDI 물품관리')
+        st.caption('병원 통합품목 · 신청/처리 · 사용·재고')
+    centered_metric(a,'병원 전체 품목',f'{len(items):,}종')
+    centered_metric(b,'신청 대기',f"{sum(r.get('처리상태')=='신청' for r in req):,}건")
+    centered_metric(c,'수령 대기',f"{sum(r.get('처리상태') in ('승인','출고') for r in req):,}건")
+    with d:
+        with st.container(key='hm_inventory_metric'):
+            st.markdown('<div style="text-align:center;font-size:.87rem">'+escape(label)+' 보유품목</div>',unsafe_allow_html=True)
+            st.button(f'{len(held):,}종',key='hm_held_inventory_open',on_click=open_held_inventory,
+                      use_container_width=True,help='현재고가 있는 품목 목록을 엽니다. 앱에 기록된 수량 기준입니다.')
+            st.markdown('<div style="text-align:center;font-size:.72rem;color:#777">앱 기록 기준 · 눌러서 목록 보기</div>',unsafe_allow_html=True)
+    st.markdown('<style>.st-key-hm_inventory_metric button{font-size:1.45rem;font-weight:700;min-height:2.35rem;border-color:transparent;background:transparent}.st-key-hm_inventory_metric button p{font-size:1.45rem;font-weight:700}.st-key-hm_inventory_metric button:hover{border-color:#bd3649;background:#fff5f6}</style>',unsafe_allow_html=True)
+    if negative:st.warning(f'{label} 재고 확인이 필요한 품목이 {len(negative):,}종 있습니다. 사용·재고에서 음수 재고를 확인해 주세요.')
+    if can_view_purchase_price(user):
+        _,changes=load('HIRA_Change')
+        pending=sum(r.get('상태')=='대기' for r in changes)
+        if pending:st.info(f'심평원 변경 승인대기 {pending}건 · 왼쪽 메뉴 → 상한가 변경관리에서 처리')
+
+
+def render_workspace(user):
+    history_clicked=False
+    notice=st.session_state.pop('hm_notice',None)
+    if notice:st.toast(notice,icon='✅')
+    master=can_view_purchase_price(user)
+    deps=department_options(user)
+    if not deps:st.warning('담당부서가 없습니다.');return
+    identity=(user['사번'],master,st.session_state.get('hm_acting_dept') if user['사번']!=st.session_state.get('employee_id') else None)
+    if st.session_state.get('hm_workspace_identity')!=identity:
+        for k in ('hm_action','hm_scope','hm_dept','hm_query','hm_major','hm_middle','hm_active','hm_change_view'):st.session_state.pop(k,None)
+        st.session_state['hm_workspace_identity']=identity
+    names=(['전체'] if master else [])+list(deps)
+    default='전체' if master else (st.session_state.get('hm_acting_dept') if user['사번']!=st.session_state.get('employee_id') else user.get('소속부서',''))
+    if st.session_state.get('hm_dept') not in names:st.session_state['hm_dept']=default if default in names else names[0]
+    if st.session_state.get('hm_action')=='재고조사':st.session_state['hm_action']='사용·재고'
+    render_workspace_header(user)
+    actions=['품목상세','신청','승인','수령확인','사용·재고'] if master else ['신청','수령확인','사용·재고']
+    with st.container(key='hm_toolbar'):
+        a,b,c=st.columns([4.2,2.8,4.4] if master else [4,3,2],vertical_alignment='bottom',gap='small')
+        action=a.radio('업무 선택',actions,horizontal=True,label_visibility='collapsed',key='hm_action')
+        scope=b.radio('품목 범위',['전체 품목','담당부서 사용품목'],horizontal=True,label_visibility='collapsed',key='hm_scope')
+        hira=change=new=False
+        if master:
+            with c:
+                x,w=st.columns(2,gap='small');history_clicked=x.button('신청·처리 관리',key='hm_history_open',type='primary',use_container_width=True);new=w.button('＋ 품목 등록',type='primary',use_container_width=True)
+        else:
+            history_clicked=c.button('신청·처리 관리',key='hm_history_open',type='primary',use_container_width=True)
+        a,b,c,d,e=st.columns([1.3,3,1.2,1.3,1],vertical_alignment='bottom',gap='small')
+        names=(['전체'] if master else [])+list(deps)
+        default='전체' if master else (st.session_state.get('hm_acting_dept') if user['사번']!=st.session_state.get('employee_id') else user.get('소속부서',''))
+        if st.session_state.get('hm_dept') not in names:st.session_state['hm_dept']=default if default in names else names[0]
+        dept=a.selectbox('업무부서',names,key='hm_dept')
+        q=b.text_input('품목검색',placeholder='품명 · 규격 · 코드 · 구입처',key='hm_query')
+        _,items=catalog()
+        majors=['전체']+sorted({r.get('대분류','') for r in items if r.get('대분류')})
+        major=c.selectbox('대분류',majors,key='hm_major')
+        mids=['전체']+sorted({r.get('중분류','') for r in items if r.get('중분류') and (major=='전체' or r.get('대분류')==major)})
+        if st.session_state.get('hm_middle') not in mids:st.session_state['hm_middle']='전체'
+        middle=d.selectbox('중분류',mids,key='hm_middle')
+        only=e.checkbox('사용품목만',value=not master,key='hm_active')
+    if history_clicked:st.session_state['hm_change_view']=False
+    if change:st.session_state['hm_change_view']=not st.session_state.get('hm_change_view',False)
+    if hira or new:st.session_state['hm_change_view']=False
+    if master and st.session_state.get('hm_change_view'):
+        if st.button('통합 품목표로 돌아가기'):st.session_state['hm_change_view']=False;st.rerun()
+        render_hira_changes();return
+    pool=search_items(items,q,only_active=only if action not in ('승인','수령확인') else False,limit=1000000)
+    if major!='전체':pool=[r for r in pool if r.get('대분류')==major]
+    if middle!='전체':pool=[r for r in pool if r.get('중분류')==middle]
+    if scope=='담당부서 사용품목' and action not in ('승인','수령확인'):
+        _,dd=departments();target_names=set(deps) if dept=='전체' else {dept};groups={r['그룹명'] for r in dd if r['부서명'] in target_names and r.get('그룹명')}
+        pool=[r for r in pool if item_used_in(r,target_names,groups)]
+    if action=='사용·재고':
+        try:
+            prefix='hm_inventory_main_'+hashlib.sha256(str((identity,dept)).encode()).hexdigest()[:12]
+            render_inventory_hub(user,pool,dept,deps.get(dept),prefix=prefix,
+                                 positive_only=bool(st.session_state.pop('hm_inventory_positive_only',False)))
+        except (ValueError,PermissionError) as exc:st.error(str(exc))
+    elif action in ('승인','수령확인'):
+        render_requests(user,department_code=deps.get(dept),task=action,allowed_item_ids={r['병원품목ID'] for r in pool})
+    else:
+        st.caption(f'전체 {len(items):,}품목 · 검색 결과 {len(pool):,}품목 · 왼쪽 행 선택 시 업무 팝업')
+        display_columns=list(catalog_display_columns(user))
+        data=[]
+        pending=defaultdict(int)
+        if action=='신청':
+            for req in visible_request_history(user,department_code=deps.get(dept)):
+                if req.get('처리상태')=='신청':pending[req.get('병원품목ID')]+=1
+        for r in pool:
+            rec=catalog_display_record(r,user)
+            if action=='신청':rec['신청대기']=str(pending[r['병원품목ID']])+'건' if pending[r['병원품목ID']] else ''
+            data.append(rec)
+        if action=='신청':display_columns.insert(1,'신청대기')
+        fp=hashlib.sha256(str((identity,action,dept,scope,q,major,middle,only,'table-v2',st.session_state.get('hm_grid_epoch',0),[r['병원품목ID'] for r in pool])).encode()).hexdigest()[:16]
+        reopen_slot=st.container()
+        table_config=catalog_display_config(user)
+        if action=='신청':table_config['신청대기']=st.column_config.TextColumn('신청대기',width=70)
+        ev=st.dataframe(pd.DataFrame(data,columns=display_columns),hide_index=True,use_container_width=True,height=620,row_height=32,on_select='rerun',selection_mode='single-row',key='hm_main_grid_'+fp,column_config=table_config)
+        sel=ev.selection.rows
+        opened=False
+        if not (hira or new or change or history_clicked) and sel and sel[0]<len(pool):
+            item=pool[sel[0]]; token=(fp,item['병원품목ID'])
+            if st.session_state.get('hm_last_selection')!=token:
+                st.session_state['hm_last_selection']=token
+                opened=True
+                if action=='품목상세':detail_popup(item)
+                elif dept=='전체':st.warning('신청할 업무부서를 먼저 선택하세요.')
+                elif action=='신청':request_popup(user,item,dept)
+        if not sel:st.session_state.pop('hm_last_selection',None)
+        reopen= reopen_slot.button('선택 품목 다시 열기',key='hm_reopen',disabled=not bool(sel))
+        if sel and sel[0]<len(pool) and not (hira or new or change or history_clicked) and reopen and not opened:
+            item=pool[sel[0]]
+            if action=='품목상세':detail_popup(item)
+            elif dept=='전체':st.warning('업무부서를 선택하세요.')
+            elif action=='신청':request_popup(user,item,dept)
+            else:stock_popup(user,item,dept)
+    if history_clicked:request_history_popup(user,dept)
+    elif master and hira:st.session_state.pop('hm_hira_results',None);hira_popup()
+    elif master and new:
+        for k in ('reg_selected','reg_hits','reg_total','reg_query','reg_manual','reg_direct'):st.session_state.pop(k,None)
+        st.session_state['reg_revision']=st.session_state.get('reg_revision',0)+1
+        new_item_popup()
+
+
+def inventory_statistics_records(data, start, end, department_codes, *, combine_items=False):
+    """Produce price-free report rows, preserving unknown opening/closing values."""
+    rows=inventory_period(data,start,end,department_codes=department_codes)
+    items={r['병원품목ID']:r for r in data['items']}
+    names={code:name for name,code in data['allowed_departments'].items()}
+    tracked={(r.get('부서코드'),r.get('병원품목ID')) for r in data['stock']+data['movements']}
+    tracked.update((r.get('부서코드'),r.get('병원품목ID')) for r in data['requests'] if r.get('처리상태')=='수령완료')
+    output=[]
+    for row in rows:
+        iid=row['item'];dc=row['dept'];item=items.get(iid,{})
+        if (dc,iid) not in tracked:continue
+        values={'_item_id':iid,'_department_code':dc,'부서':names.get(dc,dc),
+                '품명':item.get('관리품명',iid),'규격':item.get('관리규격',''),'단위':row.get('unit',''),
+                '기간 시작 재고':row.get('opening'),'수령량':row.get('received',0),
+                '사용량':row.get('used',0),'실사 확인 사용':row.get('estimated_used',0),
+                '기타 조정':row.get('adjustment',0),'기간 종료 재고':row.get('closing'),
+                '오늘 현재고':row.get('current'),'최근 실사':date_only(row.get('last_count_at','')),
+                '_warnings':list(row.get('warnings') or [])}
+        output.append(values)
+    if not combine_items:return output
+    grouped={}
+    amount_fields=['기간 시작 재고','수령량','사용량','실사 확인 사용','기타 조정','기간 종료 재고','오늘 현재고']
+    for row in output:
+        key=(row['_item_id'],row['단위'])
+        if key not in grouped:
+            grouped[key]={**row,'_department_code':None,'부서':'전체',
+                          '_warnings':list(row['_warnings'])}
+        else:
+            target=grouped[key]
+            for field in amount_fields:
+                target[field]=None if target[field] is None or row[field] is None else target[field]+row[field]
+            target['최근 실사']=max(target['최근 실사'],row['최근 실사'])
+            target['_warnings'].extend(row['_warnings'])
+    return list(grouped.values())
+
+
+def request_statistics_records(data, start, end, department_codes, *, combine_items=False):
+    """Request/cancellation history is kept separate from consumption balances."""
+    agg=defaultdict(lambda:[0,0,0])
+    allowed=set(department_codes)
+    for row in data['requests']:
+        if row.get('부서코드') not in allowed:continue
+        key=(row['부서코드'],row['병원품목ID'])
+        factor=posint(row.get('환산수량') or '1')
+        if start<=date_only(row.get('신청일',''))<=end:
+            index=1 if row.get('처리상태')==REQUEST_CANCEL_STATUS else 0
+            agg[key][index]+=posint(row.get('신청수량'))*factor
+        if row.get('처리상태')=='수령완료' and start<=date_only(row.get('수령일',''))<=end:
+            agg[key][2]+=posint(row.get('출고수량') or row.get('신청수량'))*factor
+    items={r['병원품목ID']:r for r in data['items']}
+    names={code:name for name,code in data['allowed_departments'].items()}
+    output=[]
+    for (dc,iid),quantities in sorted(agg.items()):
+        item=items.get(iid,{})
+        try:unit=pack_details(item)[1]
+        except ValueError:unit=item.get('재고기준단위') or item.get('관리단위','')
+        output.append({'_item_id':iid,'_department_code':dc,'부서':names.get(dc,dc),
+                       '품명':item.get('관리품명',iid),'규격':item.get('관리규격',''),'단위':unit,
+                       '신청량':quantities[0],'취소량':quantities[1],'수령량':quantities[2]})
+    if not combine_items:return output
+    grouped={}
+    for row in output:
+        key=(row['_item_id'],row['단위'])
+        if key not in grouped:grouped[key]={**row,'_department_code':None,'부서':'전체'}
+        else:
+            for field in ('신청량','취소량','수령량'):grouped[key][field]+=row[field]
+    return list(grouped.values())
+
+
+@st.dialog('사용내역 입력·정정',width='large')
+def statistics_usage_popup(user, department_code, item_id, start, end):
+    deps=_inventory_permissions(user)
+    if not deps:st.warning('담당 부서를 확인해 주세요.');return
+    if department_code not in deps.values():
+        chosen=st.selectbox('입력·정정할 부서',['부서를 선택하세요']+list(deps),key='hm_stats_popup_dept_'+item_id)
+        if chosen not in deps:st.info('부서를 선택하면 해당 품목의 사용내역을 확인하고 수정할 수 있습니다.');return
+        department_code=deps[chosen]
+    prefix='hm_stats_usage_'+hashlib.sha256(str((user['사번'],department_code,item_id)).encode()).hexdigest()[:14]
+    render_usage_history(user,department_code,item_id,date_from=start,date_to=end,prefix=prefix)
+
+
 def render_statistics(user):
     st.subheader('물품 통계')
-    deps=department_options(user)
+    deps=_inventory_permissions(user)
     if not deps:st.info('담당부서가 없습니다.');return
-    a,b,c,d=st.columns(4)
-    dept=a.selectbox('부서',['전체']+list(deps))
-    mode=b.selectbox('기간',['이번 달','기간 지정'])
-    grouping=d.selectbox('집계',['부서별','품목별 합계'])
+    identity=(user['사번'],safe_str(user.get('권한')),st.session_state.get('hm_acting_dept'))
+    if st.session_state.get('hm_stats_identity')!=identity:
+        for key in list(st.session_state):
+            if key.startswith('hm_stats_'):st.session_state.pop(key,None)
+        st.session_state['hm_stats_identity']=identity
     today=datetime.now(KST).date()
-    dates=c.date_input('조회 기간',value=(today.replace(day=1),today)) if mode=='기간 지정' else (today.replace(day=1),today)
-    if not isinstance(dates,(tuple,list)) or len(dates)!=2:return
+    a,b,c,d=st.columns([1.2,1.1,1.5,1.1])
+    dept_options=['전체']+list(deps)
+    if st.session_state.get('hm_stats_department') not in dept_options:
+        default=st.session_state.get('hm_dept',user.get('소속부서','전체'))
+        st.session_state['hm_stats_department']=default if default in dept_options else '전체'
+    dept=a.selectbox('부서',dept_options,key='hm_stats_department')
+    mode=b.selectbox('기간',['이번 달','기간 지정'],key='hm_stats_period')
+    grouping=d.selectbox('집계',['부서별','품목별 합계'],key='hm_stats_grouping')
+    dates=c.date_input('조회 기간',value=(today.replace(day=1),today),max_value=today,key='hm_stats_dates') if mode=='기간 지정' else (today.replace(day=1),today)
+    if not isinstance(dates,(tuple,list)) or len(dates)!=2:
+        st.info('조회할 시작일과 종료일을 선택해 주세요.');return
     start,end=map(str,dates)
-    allowed=set(deps.values()) if dept=='전체' else {deps[dept]}
-    _,items=catalog();_,req=load_requests();_,stock=load_inventory();_,mov=movement_rows(required=True)
-    req=[r for r in req if r['부서코드'] in allowed];stock=[r for r in stock if r['부서코드'] in allowed];mov=[r for r in mov if r['부서코드'] in allowed]
-    balances=stock_totals(stock,req,mov);agg=defaultdict(lambda:[0,0,0,0])
-    for r in req:
-        k=(r['부서코드'],r['병원품목ID']);factor=posint(r.get('환산수량') or '1')
-        if start<=date_only(r['신청일'])<=end:
-            index=3 if r.get('처리상태')==REQUEST_CANCEL_STATUS else 0
-            agg[k][index]+=posint(r['신청수량'])*factor
-        if r['처리상태']=='수령완료' and start<=date_only(r.get('수령일',''))<=end:agg[k][1]+=posint(r.get('출고수량') or r['신청수량'])*factor
-    for r in mov:
-        if r['구분']=='사용' and start<=date_only(r['처리일시'])<=end:agg[(r['부서코드'],r['병원품목ID'])][2]-=int(r['변동수량'])
-    lookup={r['병원품목ID']:r for r in items}; names={v:k for k,v in deps.items()};out=[]
-    for k in sorted(set(agg)|set(balances)):
-        item=lookup.get(k[1],{});x=agg[k]
-        try:base=pack_details(item)[1]
-        except ValueError:base=item.get('관리단위','')
-        out.append({'부서':names.get(k[0],k[0]),'품목ID':k[1],'품명':item.get('관리품명',''),'규격':item.get('관리규격',''),'기준단위':base,'신청량':x[0],'취소량':x[3],'수령량':x[1],'사용량':x[2],'현재 보유량':balances.get(k,0)})
-    st.caption('신청량은 취소 제외, 취소량은 조회 기간에 신청한 건 중 현재 취소된 수량입니다(취소일 기준 아님). 수령·사용량은 각 처리일, 보유량은 현재 기준입니다. 모든 수량은 재고기준단위로 환산합니다.')
-    df=pd.DataFrame(out,columns=['부서','품목ID','품명','규격','기준단위','신청량','취소량','수령량','사용량','현재 보유량'])
-    if grouping=='품목별 합계' and not df.empty:
-        df=df.groupby(['품목ID','품명','규격','기준단위'],as_index=False)[['신청량','취소량','수령량','사용량','현재 보유량']].sum()
-    st.dataframe(df,hide_index=True,use_container_width=True,height=560)
-    st.download_button('통계 CSV 다운로드',df.to_csv(index=False).encode('utf-8-sig'),'material_statistics.csv','text/csv')
+    if start>end or end>str(today):st.error('조회 기간을 확인해 주세요. 종료일은 오늘까지 선택할 수 있습니다.');return
+    codes=set(deps.values()) if dept=='전체' else {deps[dept]}
+    view=st.radio('통계 보기',['사용·재고','신청·취소'],horizontal=True,key='hm_stats_view')
+    try:
+        data=inventory_data(user)
+        if view=='사용·재고':
+            records=inventory_statistics_records(data,start,end,codes,combine_items=grouping=='품목별 합계')
+        else:
+            records=request_statistics_records(data,start,end,codes,combine_items=grouping=='품목별 합계')
+    except (ValueError,PermissionError) as exc:st.error(str(exc));return
+    records.sort(key=lambda r:(r['부서'],r['품명'],r['규격'],r['_item_id']))
+    if view=='사용·재고':
+        held={r['_item_id'] for r in records if r['기간 종료 재고'] is not None and r['기간 종료 재고']>0}
+        used={r['_item_id'] for r in records if r['사용량']>0}
+        unknown=sum(r['기간 종료 재고'] is None for r in records)
+        m1,m2,m3=st.columns(3)
+        centered_metric(m1,'기간 중 사용품목',f'{len(used):,}종')
+        centered_metric(m2,'기간 종료 보유품목',f'{len(held):,}종')
+        centered_metric(m3,'기간 종료 재고 미확인',f'{unknown:,}건')
+        st.caption(f'{start} ~ {end} · 기간 시작 재고 + 수령량 − 사용량 + 기타 조정 = 기간 종료 재고. 사용량은 실제 사용일 기준입니다.')
+        st.caption('실사에서 사용 누락으로 확인한 수량은 사용량에 포함합니다. —는 해당 시점의 재고 미확인입니다.')
+        extra_current=st.checkbox('오늘 현재고도 함께 보기',key='hm_stats_show_current')
+        show_estimated=any(r['실사 확인 사용'] for r in records)
+        columns=(['부서'] if grouping=='부서별' and dept=='전체' else [])+['품명','규격','단위','기간 시작 재고','수령량','사용량']
+        if show_estimated:columns.append('실사 확인 사용')
+        columns+=['기타 조정','기간 종료 재고']
+        if extra_current:columns.append('오늘 현재고')
+        warnings=sorted({warning for row in records for warning in row.get('_warnings',[]) if warning})
+        if warnings:
+            with st.expander('과거 재고 확인 안내'):
+                for warning in warnings[:12]:st.caption(warning)
+    else:
+        columns=(['부서'] if grouping=='부서별' and dept=='전체' else [])+['품명','규격','단위','신청량','취소량','수령량']
+        st.caption('신청량은 취소 제외입니다. 취소량은 조회 기간에 신청한 건 중 현재 취소된 수량이며, 수령량은 수령일 기준입니다.')
+    if not records:
+        st.info('조회 기간에 표시할 기록이 없습니다. 사용·재고에서 최초 재고를 확인하거나 사용량을 입력해 주세요.' if view=='사용·재고' else '조회 기간에 신청·취소·수령 기록이 없습니다.')
+        return
+    df=pd.DataFrame([{column:row.get(column) for column in columns} for row in records],columns=columns)
+    numbers=[col for col in columns if col not in ('부서','품명','규격','단위')]
+    for col in numbers:df[col]=pd.array(df[col],dtype='Int64')
+    config={'품명':st.column_config.TextColumn('품명',width=300),'규격':st.column_config.TextColumn('규격',width=145),
+            '단위':_inventory_text_column('단위',width=65),'부서':st.column_config.TextColumn('부서',width=110)}
+    for col in numbers:
+        help_text='전체 사용량에 이미 포함되어 있습니다.' if col=='실사 확인 사용' else ('조회 기간 종료일이 아닌 오늘의 재고입니다.' if col=='오늘 현재고' else None)
+        config[col]=_inventory_number_column(col,width=110,format='%d',help=help_text)
+    if view=='사용·재고':
+        st.caption('품목 행을 선택하면 사용내역 입력·정정 창이 열립니다.')
+        fingerprint=hashlib.sha256(str((identity,dept,start,end,grouping,columns,[(r['_department_code'],r['_item_id']) for r in records],st.session_state.get('hm_grid_epoch',0))).encode()).hexdigest()[:15]
+        slot=st.container()
+        event=st.dataframe(df,hide_index=True,use_container_width=True,height=560,row_height=34,
+                           column_config=config,on_select='rerun',selection_mode='single-row',key='hm_stats_grid_'+fingerprint)
+        selection=event.selection.rows
+        row=records[selection[0]] if selection and selection[0]<len(records) else None
+        reopen=slot.button('선택 품목 사용내역 입력·정정',key='hm_stats_usage_reopen',disabled=row is None)
+        token=(fingerprint,row['_department_code'],row['_item_id']) if row else None
+        if row and (reopen or st.session_state.get('hm_stats_opened')!=token):
+            st.session_state['hm_stats_opened']=token
+            statistics_usage_popup(user,row['_department_code'],row['_item_id'],start,end)
+        if row is None:st.session_state.pop('hm_stats_opened',None)
+    else:st.dataframe(df,hide_index=True,use_container_width=True,height=560,row_height=34,column_config=config)
+    filename='material_usage_inventory.csv' if view=='사용·재고' else 'material_request_statistics.csv'
+    st.download_button('통계 CSV 다운로드',df.to_csv(index=False).encode('utf-8-sig'),filename,'text/csv',key='hm_stats_download')
 
 
 def main():
