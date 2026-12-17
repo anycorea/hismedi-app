@@ -56,7 +56,7 @@ def safe_str(v): return "" if v is None else str(v).strip()
 
 def sheet_data(name, ttl_key=None):
     values=ws(name).get_all_values()
-    if not values: raise ValueError(f"{name} 시트의 헤더가 없습니다.")
+    if not values: raise ValueError(f"{name}: 데이터 항목이 설정되지 않았습니다.")
     headers=[safe_str(x) for x in values[0]]
     if len(set(x for x in headers if x)) != len([x for x in headers if x]):
         raise ValueError(f"{name}: 헤더가 중복되어 있습니다.")
@@ -105,7 +105,7 @@ def set_fields(sheet, record, changes, headers):
 
 def require_columns(headers, required, name):
     missing=[c for c in required if c not in headers]
-    if missing: raise ValueError(f"{name} 누락 컬럼: {', '.join(missing)}. 구글시트 1행에 해당 헤더를 직접 추가해 주세요.")
+    if missing: raise ValueError(f"{name} 누락 컬럼: {', '.join(missing)}. 데이터베이스에 필요한 항목이 있는지 확인해 주세요.")
 
 def active(v): return str(v).strip().upper() != 'N'
 
@@ -310,7 +310,8 @@ def render_style():
     st.markdown("""
     <style>
     html {scrollbar-gutter:stable;}
-    .block-container {max-width: 1760px; padding-top: 2.8rem!important; padding-bottom: .7rem;}
+    /* Keep content below the fixed app header, including on smaller screens. */
+    .block-container {max-width: 1760px; padding-top: 4.5rem!important; padding-bottom: .7rem;}
     h1 {font-size: 1.45rem !important; margin-bottom: .35rem !important;}
     [data-testid="stDataFrame"] {font-size:12px!important;}
     [data-testid="stMain"] [role="radiogroup"] label p{font-size:13px!important;}
@@ -363,7 +364,7 @@ def render_style():
     .hm-login-label {font-weight:750;font-size:15px;white-space:nowrap;}
     .hm-login-help {font-size:12px;color:#718096;}
     @media (max-width:1000px) {
-        .block-container {padding-left:1.1rem;padding-right:1.1rem;padding-top:2.8rem!important;}
+        .block-container {padding-left:1.1rem;padding-right:1.1rem;}
         .hm-login-photo img {max-height:42vh;}
     }
     .hm-head-title {font-size:1.45rem;font-weight:730;line-height:1.3;letter-spacing:-.035em;}
@@ -444,6 +445,42 @@ def render_login_visual():
             )
         return form_col
     return st.container()
+
+
+def render_login_keyboard():
+    """Enter moves from employee ID to PIN; PIN keeps native form submission."""
+    script = """<script>
+    (() => {
+        const doc = window.parent.document;
+        const slot = '__hismediLoginEnter';
+        if (doc[slot]) doc.removeEventListener('keydown', doc[slot], true);
+        const handler = event => {
+            if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 ||
+                event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+            const id = doc.querySelector('.st-key-hm_login_id input');
+            const pin = doc.querySelector('.st-key-hm_login_pin input');
+            if (!id || !pin || (event.target !== id && event.target !== pin)) return;
+            if (event.repeat || event.target === id) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                if (!event.repeat) pin.focus();
+            }
+        };
+        doc[slot] = handler;
+        doc.addEventListener('keydown', handler, true);
+        window.addEventListener('pagehide', () => {
+            if (doc[slot] === handler) {
+                doc.removeEventListener('keydown', handler, true);
+                delete doc[slot];
+            }
+        }, {once: true});
+    })();
+    </script>"""
+    if hasattr(st, 'iframe'):
+        st.iframe(script, height=1, tab_index=-1)
+    else:
+        from streamlit.components.v1 import html
+        html(script, height=0, tab_index=-1)
 
 
 def render_personal(user):
@@ -651,7 +688,7 @@ def movement_rows(*, required=False, fresh=False):
         require_columns(h,MOVEMENT_HEADERS,'Hospital_Movement')
         return h,rows
     except WorksheetNotFound:
-        if required:raise ValueError('Hospital_Movement 시트와 헤더를 먼저 추가하세요.')
+        if required:raise ValueError('사용·재고 데이터 설정이 필요합니다. 관리자에게 문의해 주세요.')
         return [],[]
 
 
@@ -883,7 +920,7 @@ def initialize_master_if_needed(users,headers):
     if not masters:st.error('Emp에 사용중인 MASTER가 없습니다.');st.stop()
     if any(r.get('PIN해시') and r.get('PIN솔트') for r in masters):return
     render_header('최초 관리자 설정')
-    st.info('최초 MASTER PIN을 등록해 주세요. 기존 Auth 시트를 사용하지 않습니다.')
+    st.info('최초 MASTER PIN을 등록해 주세요.')
     with st.form('setup_master'):
         eid=st.text_input('MASTER 사번',max_chars=6)
         setup=st.text_input('관리자 설정키',type='password')
@@ -1295,7 +1332,7 @@ def parse_bulk_item_text(text):
     import uuid
 
     if not isinstance(text, str):
-        raise ValueError('구글시트에서 복사한 표를 붙여넣어 주세요.')
+        raise ValueError('복사한 표 데이터를 붙여넣어 주세요.')
     if len(text.encode('utf-8')) > BULK_ITEM_MAX_TEXT_BYTES:
         raise ValueError('붙여넣기 내용이 너무 큽니다. 최대 2 MB씩 나누어 등록하세요.')
     reader = csv.reader(io.StringIO(text.lstrip('\ufeff'), newline=''), delimiter='\t', strict=True)
@@ -1840,8 +1877,8 @@ def render_bulk_registration():
 
 def render_registration_body():
     _bulk_require_master()
-    mode = hm_view('등록 방법', ['개별 등록','구글시트 붙여넣기'], 'hm_registration_mode')
-    if mode == '구글시트 붙여넣기':
+    mode = hm_view('등록 방법', ['개별 등록','표 붙여넣기'], 'hm_registration_mode')
+    if mode == '표 붙여넣기':
         render_bulk_registration()
         return
     method = st.selectbox('등록할 품목', ['코드 없는 품목','심평원 품목 검색','심평원 코드 직접 조회'], key='hm_single_method')
@@ -1953,7 +1990,7 @@ def render_system_management():
     view = a.selectbox('관리 대상', ['직원', '부서', '담당자 요청', 'PIN 발급'], key='hm_simple_admin_view')
     if view in ('직원', '부서'):
         mode = b.selectbox('작업', ['조회·수정', '신규 등록'], key='hm_simple_admin_mode_' + view)
-        query = c.text_input('검색', placeholder='이름 · 부서 · 코드', key='hm_simple_admin_query_' + view, disabled=mode == '신규 등록')
+        query = hm_search_input(c, '검색', placeholder='이름 · 부서 · 코드', key='hm_simple_admin_query_' + view, disabled=mode == '신규 등록')
         if view == '직원':
             render_employee_admin(query=query if mode == '조회·수정' else '', create_new=mode == '신규 등록')
         else:
@@ -1977,7 +2014,7 @@ def render_staff_request(user):
         headers, rows = load('Hospital_Staff_Request')
         require_columns(headers, STAFF_HEADERS, 'Hospital_Staff_Request')
     except (WorksheetNotFound, ValueError):
-        st.info('Hospital_Staff_Request 시트 설정 후 이용 가능합니다.'); return
+        st.info('직원 요청 데이터 설정 후 이용 가능합니다.'); return
     mode = hm_view('담당자 요청 보기', ['요청 내역', '새 요청'], key='hm_simple_staff_mode')
     if mode == '요청 내역':
         fields = ['부서', '요청일시', '구분', '대상사번', '대상이름', '비고', '상태']
@@ -2027,7 +2064,7 @@ def render_staff_admin():
         headers, rows = load('Hospital_Staff_Request')
         require_columns(headers, STAFF_HEADERS, 'Hospital_Staff_Request')
     except (WorksheetNotFound, ValueError):
-        st.info('담당자 요청 시트 설정 후 이용 가능합니다.'); return
+        st.info('담당자 요청 데이터 설정 후 이용 가능합니다.'); return
     scope = st.selectbox('표시할 요청', ['대기', '전체'], key='hm_simple_staff_scope')
     visible = sorted([r for r in rows if scope == '전체' or r.get('상태') == '대기'], key=lambda r: r.get('요청일시', ''), reverse=True)
     key = 'hm_simple_staff_admin_' + scope
@@ -3460,7 +3497,7 @@ def render_workspace(user):
     headers,items = catalog()
     a,b,c,d,e,f = st.columns([1.15,2.8,1.35,1.05,1.05,.8],gap='small',vertical_alignment='bottom')
     dept = a.selectbox('업무부서',names,key='hm_dept')
-    query = b.text_input('품목검색',placeholder='품명 · 규격 · 코드 · 구입처',key='hm_query')
+    query = hm_search_input(b, '품목검색', placeholder='품명 · 규격 · 코드 · 구입처', key='hm_query')
     codes = set(deps.values()) if dept == '전체' else {deps[dept]}
     history = request_item_departments()
     history_ids = {item_id for item_id, by_code in history.items() if codes.intersection(by_code)}
@@ -3606,7 +3643,7 @@ def render_statistics(user):
     a, b, c = st.columns([3.2, 1.8, .65], vertical_alignment='bottom')
     with a:
         view = hm_view('통계 보기', ['사용·재고', '사용내역 수정', '사용량 입력', '신청·취소'], key='hm_stats_view')
-    query = b.text_input('품목검색', placeholder='품명 · 규격 · 코드', key='hm_stats_query')
+    query = hm_search_input(b, '품목검색', placeholder='품명 · 규격 · 코드', key='hm_stats_query')
     c.button('새로고침', key='hm_stats_reload', on_click=refresh)
     try:
         data = inventory_data(user)
@@ -3677,6 +3714,20 @@ def render_statistics(user):
 def hm_grid_height(row_count, maximum=390):
     """Keep long lists inside the grid instead of growing the whole page."""
     return min(maximum, max(108, 38 + 32 * int(row_count)))
+
+
+def hm_clear_search(key):
+    st.session_state[key] = ''
+
+
+def hm_search_input(container, label, *, key, placeholder='', disabled=False):
+    """A local filter with one-click clearing; other filter choices stay intact."""
+    field, clear = container.columns([10, 1], gap='small', vertical_alignment='bottom')
+    query = field.text_input(label, key=key, placeholder=placeholder, disabled=disabled)
+    clear.button('×', key=key+'_clear', help='검색어 지우기',
+                 on_click=hm_clear_search, args=(key,), disabled=disabled,
+                 use_container_width=True)
+    return query
 
 
 def hm_view(label, options, key, default=None):
@@ -3863,7 +3914,8 @@ def render_catalog_grid(user, items, *, prefix='hm_catalog_cells', headers=None)
                                 disabled=[f for f in fields if f not in editable], key=prefix+'_grid_'+token)
         left, right, _ = st.columns([1.15, 1, 6])
         save = left.form_submit_button('변경 저장', type='primary', use_container_width=True)
-        reload = right.form_submit_button('새로고침', use_container_width=True)
+        reload = right.form_submit_button('다시 불러오기', use_container_width=True,
+            help='저장하지 않은 수정은 취소하고, 저장된 최신 데이터를 불러옵니다.')
     if reload:
         refresh()
         st.rerun()
@@ -3885,7 +3937,7 @@ def render_catalog_grid(user, items, *, prefix='hm_catalog_cells', headers=None)
             st.error(str(exc))
         except Exception:
             LOGGER.exception('Catalog table write response uncertain')
-            st.warning('저장 응답을 확인하지 못했습니다. 새로고침하여 저장값을 먼저 확인해 주세요.')
+            st.warning('저장 응답을 확인하지 못했습니다. ‘다시 불러오기’로 저장값을 먼저 확인해 주세요.')
 
 
 def hm_registration_result(batch_id, fields):
@@ -5331,7 +5383,7 @@ def render_hira_scan():
     scope = a.selectbox('점검 범위', ['품목 검색', '전체 보유품목'], key='hm_simple_hira_scope')
     selected_id = None
     if scope == '품목 검색':
-        keyword = b.text_input('병원 품명·규격·업체명', key='hm_simple_hira_query', placeholder='예: 카테터')
+        keyword = hm_search_input(b, '병원 품명·규격·업체명', key='hm_simple_hira_query', placeholder='예: 카테터')
         matches = search_items(items, keyword, limit=250) if keyword.strip() else []
         choices = {r['병원품목ID']: r for r in matches}
         selected_id = st.selectbox('점검할 품목', list(choices), format_func=lambda identifier: item_label(choices[identifier]),
@@ -5425,8 +5477,8 @@ def main():
             hh,_=load(name);require_columns(hh,req,name)
     except Exception as exc:
         LOGGER.exception('HISMEDI initialization failed')
-        st.error(f"Google Sheets 구조/연결 오류: {type(exc).__name__}.")
-        st.caption(str(exc)[:250] if isinstance(exc,(ValueError,WorksheetNotFound)) else 'Streamlit 로그와 공유 권한을 확인하세요.')
+        st.error(f"데이터베이스 구조/연결 오류: {type(exc).__name__}.")
+        st.caption(str(exc)[:250] if isinstance(exc,(ValueError,WorksheetNotFound)) else '관리자에게 데이터베이스 연결 상태 확인을 요청해 주세요.')
         st.stop()
     if 'employee_id' not in st.session_state:
         initialize_master_if_needed(users,emp_headers)
@@ -5435,9 +5487,10 @@ def main():
             st.markdown('<div class="hm-login-heading">HISMEDI 치료재료 관리</div>',unsafe_allow_html=True)
             st.markdown('<div class="hm-login-description"><span class="hm-login-label">직원 로그인</span><span class="hm-login-help">PIN 미발급 직원은 MASTER에게 요청하세요.</span></div>',unsafe_allow_html=True)
             with st.form('login'):
-                eid=st.text_input('사번 (6자리)',max_chars=6)
-                pin=st.text_input('PIN',type='password')
+                eid=st.text_input('사번 (6자리)',max_chars=6,key='hm_login_id')
+                pin=st.text_input('PIN',type='password',key='hm_login_pin')
                 ok=st.form_submit_button('로그인',type='primary',use_container_width=True)
+            render_login_keyboard()
         if ok:
             # Browser-session throttling; central account lockout is a later hardening task.
             locked_until=st.session_state.get('login_lock_until',0)
@@ -5562,6 +5615,6 @@ def main():
     except Exception as exc:
         LOGGER.exception('HISMEDI workflow error')
         st.error(f'업무 처리 오류: {type(exc).__name__}. Streamlit 로그를 확인하세요.')
-    st.caption('HISMEDI · 치료재료 관리 | PC 전용 · Hospital_Master 통합')
+    st.caption('HISMEDI · 치료재료 관리 | PC 전용')
 
 if __name__=='__main__':main()
